@@ -1,10 +1,10 @@
-import os
 import threading
 import time
 import re
 import sys
 from pathlib import Path
 import json
+import subprocess
 import numpy as np
 from pipeline.logger import setup_logger
 
@@ -21,9 +21,120 @@ from opi.input.blocks.block_cpcm import BlockCpcm
 class OrcaBackend:
     def __init__(self, global_config=None):
         self.global_config = global_config or {}
+
         self.working_dir = Path(
             self.global_config.get("output", {}).get("directory", ".")
         )
+
+        # -------------------------------------------------------------
+        # ORCA installation
+        # -------------------------------------------------------------
+        orca_config = self.global_config.get("orca", {})
+
+        orca_executable = orca_config.get("executable")
+        mpi_path = orca_config.get("mpi_path")
+
+        if not orca_executable:
+            raise ValueError(
+                "ORCA executable is not configured. Add, for example:\n\n"
+                "orca:\n"
+                "  executable: /path/to/orca_6_1_1/orca"
+            )
+
+        self.orca_executable = (
+            Path(orca_executable)
+            .expanduser()
+            .resolve()
+        )
+
+        if not self.orca_executable.is_file():
+            raise FileNotFoundError(
+                f"ORCA executable not found: {self.orca_executable}"
+            )
+
+        # Utilities such as orca_2mkl should belong to the same ORCA install.
+        self.orca_directory = self.orca_executable.parent
+
+        self.orca_2mkl = self.orca_directory / "orca_2mkl"
+
+        if not self.orca_2mkl.is_file():
+            raise FileNotFoundError(
+                f"ORCA wavefunction converter not found: {self.orca_2mkl}"
+            )
+
+        # -------------------------------------------------------------
+        # OpenMPI installation
+        # -------------------------------------------------------------
+        self.mpi_path = None
+
+        if mpi_path:
+            self.mpi_path = (
+                Path(mpi_path)
+                .expanduser()
+                .resolve()
+            )
+
+            if not self.mpi_path.exists():
+                raise
+
+    def _export_molden(self, calc):
+        """
+        Export the final ORCA wavefunction from GBW to Molden format
+        using ORCA's orca_2mkl utility.
+        """
+        working_dir = Path(calc.working_dir)
+        basename = calc.basename
+
+        gbw_path = working_dir / f"{basename}.gbw"
+
+        if not gbw_path.is_file():
+            raise FileNotFoundError(
+                f"Cannot export Molden wavefunction because GBW file "
+                f"does not exist: {gbw_path}"
+            )
+
+        command = [
+            str(self.orca_2mkl),
+            basename,
+            "-molden",
+        ]
+
+        logger.info(
+            f"Exporting ORCA wavefunction to Molden format: "
+            f"{' '.join(command)}"
+        )
+
+        result = subprocess.run(
+            command,
+            cwd=str(working_dir),
+            capture_output=True,
+            text=True,
+        )
+
+        if result.returncode != 0:
+            raise RuntimeError(
+                "orca_2mkl failed while exporting the Molden "
+                "wavefunction.\n"
+                f"Command: {' '.join(command)}\n"
+                f"stdout:\n{result.stdout}\n"
+                f"stderr:\n{result.stderr}"
+            )
+
+        molden_path = (
+            working_dir / f"{basename}.molden.input"
+        )
+
+        if not molden_path.is_file():
+            raise FileNotFoundError(
+                "orca_2mkl completed successfully but the expected "
+                f"Molden file was not created: {molden_path}"
+            )
+
+        logger.info(
+            f"Created Molden wavefunction: {molden_path}"
+        )
+
+        return molden_path
 
     def _wrap_result(self, calc, output):
         prop_path = Path(calc.working_dir) / f"{calc.basename}.property.json"
@@ -46,11 +157,24 @@ class OrcaBackend:
         BOHR_TO_ANG = 0.52917721092
         coords = coords_bohr * BOHR_TO_ANG
 
+        xyz_lines = [
+            str(len(atoms)),
+            "ORCA optimized geometry"
+        ]
+
+        for atom, (x, y, z) in zip(atoms, coords):
+            xyz_lines.append(
+                f"{atom:<3s} {x: .10f} {y: .10f} {z: .10f}"
+            )
+
+        geometry = "\n".join(xyz_lines) + "\n"        
+
         return {
             "energy": energy,
             "gibbs_energy": gibbs_energy,
             "atoms": atoms,
             "coords": coords.tolist(),
+            "geometry": geometry,
             "charge": data.get("Calculation_Info", {}).get("Charge"),
             "multiplicity": data.get("Calculation_Info", {}).get("Mult"),
         }
@@ -166,7 +290,10 @@ class OrcaBackend:
 
     def optimise(self, xyz_file, step, log_path=None):
         job_name = Path(xyz_file).stem
-        job_dir = Path(self.working_dir) / job_name
+
+        # staged_workflow has already created/assigned the
+        # molecule-specific working directory
+        job_dir = Path(self.working_dir).resolve()
         job_dir.mkdir(parents=True, exist_ok=True)
 
         prop_json = job_dir / f"{job_name}.property.json"
@@ -203,21 +330,61 @@ class OrcaBackend:
 
         output = calc.get_output()
         output.parse()
-        
-        return self._wrap_result(calc, output)
+
+        result = self._wrap_result(calc, output)
+
+        molden_path = self._export_molden(calc)
+        result["wfn_file"] = str(molden_path)
+
+        return result
     
     #TODO add progress tracking to SPE.
 
     def single_point(self, xyz_file, step, log_path=None):
         job_name = Path(xyz_file).stem
-        job_dir = Path(self.working_dir) / job_name
+
+        # staged_workflow has already created/assigned the
+        # molecule-specific working directory
+        job_dir = Path(self.working_dir).resolve()
         job_dir.mkdir(parents=True, exist_ok=True)
 
         prop_json = job_dir / f"{job_name}.property.json"
         if prop_json.exists():
-            logger.debug(f"Skipping completed single point for {job_name}")
-            fake_output = type("FakeOutput", (), {"working_dir": job_dir, "basename": job_name})
-            return self._wrap_result(fake_output, None)
+            logger.debug(
+                f"Using existing optimisation for {job_name}"
+            )
+
+            existing_calc = type(
+                "ExistingCalculation",
+                (),
+                {
+                    "working_dir": job_dir,
+                    "basename": job_name
+                }
+            )()
+
+            result = self._wrap_result(
+                existing_calc,
+                None
+            )
+
+            molden_path = (
+                job_dir / f"{job_name}.molden.input"
+            )
+
+            if not molden_path.is_file():
+                logger.info(
+                    "Existing optimisation has no Molden wavefunction. "
+                    "Exporting from GBW."
+                )
+
+                molden_path = self._export_molden(
+                    existing_calc
+                )
+
+            result["wfn_file"] = str(molden_path)
+
+            return result
 
         calc = self._make_calculator(
             xyz_file,

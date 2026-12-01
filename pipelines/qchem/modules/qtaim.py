@@ -33,8 +33,15 @@ def run(backend, xyz_file_or_wfn, step_config, global_config=None):
     if hasattr(xyz_file_or_wfn, 'molecule'):
         logger.debug("Received wavefunction object directly, writing to file.")
         write_wfn_file(xyz_file_or_wfn, wfn_path, os.path.basename(wfn_path))
-    elif isinstance(xyz_file_or_wfn, str) and xyz_file_or_wfn.endswith(('.wfn', '.molden')):
-        logger.debug(f"Using provided wavefunction file: {xyz_file_or_wfn}")
+    elif (
+        isinstance(xyz_file_or_wfn, str)
+        and xyz_file_or_wfn.endswith(
+            (".wfn", ".wfx", ".molden", ".molden.input")
+        )
+    ):
+        logger.debug(
+            f"Using provided wavefunction file: {xyz_file_or_wfn}"
+        )
         wfn_path = xyz_file_or_wfn
     else:
         raise ValueError("QTAIM task requires a .wfn or .molden file or wavefunction object.")
@@ -60,6 +67,7 @@ def run(backend, xyz_file_or_wfn, step_config, global_config=None):
     ]) + "\n"
 
     logger.info(f"Running Multiwfn on: {wfn_path}")
+    
     backend.run_multiwfn(
         input_file=wfn_path,
         output_dir=output_dir,
