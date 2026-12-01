@@ -313,6 +313,17 @@ def run(config_path: str):
             )
         )
 
+    if (
+        "analyse_mcss_consensus" in enabled_tasks
+        and glideem_campaign_task is None
+    ):
+        raise RuntimeError(
+            "'analyse_mcss_consensus' requires the registered "
+            "'analyse_glideem_campaign_landscape' task because "
+            "the combined consensus PyMOL export consumes its "
+            "receptor-alignment transform table."
+        )
+
     # --------------------------------------------------
     # Determine downstream requirements
     # --------------------------------------------------
@@ -364,6 +375,20 @@ def run(config_path: str):
     # --------------------------------------------------
     # Activity ligand library
     # --------------------------------------------------
+
+    source_ligand_file = (
+        Path(
+            config["inputs"]["activity_ligands"]
+        )
+        .expanduser()
+        .resolve()
+    )
+
+    if not source_ligand_file.is_file():
+        raise FileNotFoundError(
+            "Source activity ligand file not found: "
+            f"{source_ligand_file}"
+        )
 
     ligand_file = (
         output
@@ -680,6 +705,9 @@ def run(config_path: str):
             in enabled_tasks
             or
             "analyse_glideem_campaign_landscape"
+            in enabled_tasks
+            or
+            "analyse_mcss_consensus"
             in enabled_tasks
         ):
             analysis_output_dir = (
@@ -1019,23 +1047,59 @@ def run(config_path: str):
             )
 
     # --------------------------------------------------
-    # Campaign-level aligned 3D GlideEM landscape
+    # Campaign-level receptor alignment and aligned
+    # 3D GlideEM landscape
+    #
+    # The receptor-alignment transform table is also
+    # consumed by the combined MCSS consensus PyMOL
+    # export. A single structure therefore remains a
+    # valid input: it receives an identity transform,
+    # while multi-structure landscape comparisons are
+    # skipped by the campaign task.
     # --------------------------------------------------
 
-    if (
-        "analyse_glideem_campaign_landscape"
-        in enabled_tasks
-    ):
-        if len(
-            glideem_analysis_results
-        ) >= 2:
-            logger.info(
-                "Generating aligned campaign-level "
-                "GlideEM pose landscape"
+    alignment_transforms_file = (
+        output
+        / "analysis"
+        / "glideem"
+        / "campaign_landscape"
+        / "receptor_alignment_transforms.csv"
+    )
+
+    campaign_alignment_required = bool(
+        {
+            "analyse_glideem_campaign_landscape",
+            "analyse_mcss_consensus",
+        }
+        & enabled_tasks
+    )
+
+    if campaign_alignment_required:
+        if glideem_analysis_results:
+            campaign_output_dir = (
+                output
+                / "analysis"
+                / "glideem"
+                / "campaign_landscape"
             )
 
+            if len(glideem_analysis_results) == 1:
+                logger.info(
+                    "Generating the campaign receptor-alignment "
+                    "transform table for one GlideEM structure. "
+                    "The campaign task will write an identity "
+                    "transform and skip multi-structure landscape "
+                    "comparisons."
+                )
+            else:
+                logger.info(
+                    "Generating aligned campaign-level "
+                    "GlideEM pose landscape for %d structures",
+                    len(glideem_analysis_results),
+                )
+
             try:
-                glideem_campaign_task(
+                campaign_result = glideem_campaign_task(
                     backend,
                     None,
                     config,
@@ -1043,17 +1107,44 @@ def run(config_path: str):
                         glideem_analysis_results
                     ),
                     output_dir=(
-                        output
-                        / "analysis"
-                        / "glideem"
-                        / "campaign_landscape"
+                        campaign_output_dir
                     ),
+                )
+
+                returned_transform_file = Path(
+                    campaign_result[
+                        "alignment_transforms"
+                    ]
+                ).expanduser().resolve()
+
+                if (
+                    returned_transform_file
+                    != alignment_transforms_file.resolve()
+                ):
+                    logger.warning(
+                        "Campaign task returned a transform path "
+                        "different from the workflow-standard path: "
+                        "%s",
+                        returned_transform_file,
+                    )
+
+                if not returned_transform_file.is_file():
+                    raise RuntimeError(
+                        "Campaign receptor-alignment task "
+                        "completed without generating its returned "
+                        "transform table: "
+                        f"{returned_transform_file}"
+                    )
+
+                alignment_transforms_file = (
+                    returned_transform_file
                 )
 
             except Exception as exc:
                 logger.error(
-                    "Campaign GlideEM landscape analysis "
-                    "failed; continuing workflow: %s",
+                    "Campaign GlideEM receptor alignment and "
+                    "landscape analysis failed; continuing "
+                    "workflow: %s",
                     exc,
                     exc_info=True,
                 )
@@ -1066,19 +1157,16 @@ def run(config_path: str):
                         "stage": (
                             "glideem_campaign_analysis"
                         ),
-                        "error": str(
-                            exc
-                        ),
+                        "error": str(exc),
                     }
                 )
 
         else:
             logger.warning(
-                "Campaign GlideEM landscape analysis was "
-                "enabled, but fewer than two successful "
-                "per-structure analyses are available."
+                "Campaign receptor alignment is required, "
+                "but no successful per-structure GlideEM "
+                "analysis results are available."
             )
-
     # --------------------------------------------------
     # If nothing downstream of GlideEM is enabled,
     # workflow can finish here.
@@ -1711,6 +1799,16 @@ def run(config_path: str):
         )
 
         try:
+
+            if not alignment_transforms_file.is_file():
+                raise FileNotFoundError(
+                    "MCSS consensus analysis requires the "
+                    "campaign receptor-alignment transform table, "
+                    "but the campaign alignment stage did not "
+                    "generate it: "
+                    f"{alignment_transforms_file}"
+                )
+
             consensus_results = (
                 analyse_mcss_consensus(
                     complex_jobs=(
@@ -1719,6 +1817,9 @@ def run(config_path: str):
                     poseviewers=(
                         poseviewers
                     ),
+                    source_ligand_file=(
+                        source_ligand_file
+                    ),
                     output_dir=(
                         output
                         / "analysis"
@@ -1726,11 +1827,7 @@ def run(config_path: str):
                         / "consensus"
                     ),
                     alignment_transforms_file=(
-                        output
-                        / "analysis"
-                        / "glideem"
-                        / "campaign_landscape"
-                        / "receptor_alignment_transforms.csv"
+                        alignment_transforms_file
                     ),
                     config=(
                         consensus_cfg
