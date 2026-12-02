@@ -101,7 +101,7 @@ class OrcaBackend:
             "-molden",
         ]
 
-        logger.info(
+        logger.debug(
             f"Exporting ORCA wavefunction to Molden format: "
             f"{' '.join(command)}"
         )
@@ -133,7 +133,7 @@ class OrcaBackend:
             )
 
         logger.info(
-            f"Created Molden wavefunction: {molden_path}"
+            f"Exported Molden-formatted wavefunction: {molden_path}"
         )
 
         return molden_path
@@ -431,21 +431,169 @@ class OrcaBackend:
         sys.stdout.write(f"\r[{'#' * bar}{'.' * (25 - bar)}] {pct:3d}%")
         sys.stdout.flush()
 
-    def _monitor_logfile(self, logfile, stop_event, max_cycles=25):
-        last_cycle = 0
+    def _format_elapsed(self, seconds):
+        seconds = int(seconds)
+
+        hours, remainder = divmod(seconds, 3600)
+        minutes, seconds = divmod(remainder, 60)
+
+        if hours:
+            return f"{hours}h {minutes:02d}m {seconds:02d}s"
+
+        if minutes:
+            return f"{minutes}m {seconds:02d}s"
+
+        return f"{seconds}s"
+
+
+    def _monitor_logfile(
+        self,
+        logfile,
+        stop_event,
+        heartbeat_interval=120,
+    ):
+        """
+        Monitor a running ORCA geometry optimisation.
+
+        Reports:
+        - new optimisation cycles
+        - current electronic energy when available
+        - energy change between cycles
+        - periodic heartbeat when a cycle takes a long time
+
+        Does not attempt to estimate percentage completion.
+        """
+        start_time = time.monotonic()
+        last_heartbeat = start_time
+
+        last_cycle = None
+        last_energy = None
+
         while not stop_event.is_set():
-            if logfile.exists():
-                text = logfile.read_text(errors="ignore")
-                matches = re.findall(r"GEOMETRY OPTIMIZATION CYCLE\s+(\d+)", text)
-                if matches:
-                    current = int(matches[-1])
-                    if current != last_cycle:
-                        last_cycle = current
-                        pct = min(100, int((current / max_cycles) * 100))
-                        self._print_progress(pct)
-            time.sleep(0.2)
-        self._print_progress(100)
-        print("")
+
+            now = time.monotonic()
+
+            if logfile.is_file():
+                text = logfile.read_text(
+                    errors="ignore"
+                )
+
+                # -----------------------------------------------------
+                # Geometry optimization cycle
+                # -----------------------------------------------------
+
+                cycle_matches = re.findall(
+                    r"GEOMETRY OPTIMIZATION CYCLE\s+(\d+)",
+                    text,
+                )
+
+                if cycle_matches:
+                    current_cycle = int(
+                        cycle_matches[-1]
+                    )
+
+                    if current_cycle != last_cycle:
+
+                        elapsed = self._format_elapsed(
+                            now - start_time
+                        )
+
+                        # Find energies in the output accumulated so far.
+                        #
+                        # ORCA commonly writes:
+                        #
+                        # FINAL SINGLE POINT ENERGY   -xxx.xxxxx
+                        #
+                        energy_matches = re.findall(
+                            r"FINAL SINGLE POINT ENERGY\s+"
+                            r"(-?\d+\.\d+)",
+                            text,
+                        )
+
+                        current_energy = None
+
+                        if energy_matches:
+                            current_energy = float(
+                                energy_matches[-1]
+                            )
+
+                        message = (
+                            f"[{elapsed}] "
+                            f"OPT cycle {current_cycle}"
+                        )
+
+                        if current_energy is not None:
+                            message += (
+                                f" | E = "
+                                f"{current_energy:.8f} Eh"
+                            )
+
+                            if last_energy is not None:
+                                delta_e = (
+                                    current_energy
+                                    - last_energy
+                                )
+
+                                message += (
+                                    f" | dE = "
+                                    f"{delta_e:+.6f} Eh"
+                                )
+
+                            last_energy = current_energy
+
+                        logger.info(message)
+
+                        last_cycle = current_cycle
+                        last_heartbeat = now
+
+                # -----------------------------------------------------
+                # Convergence
+                # -----------------------------------------------------
+
+                if (
+                    "THE OPTIMIZATION HAS CONVERGED"
+                    in text
+                ):
+                    elapsed = self._format_elapsed(
+                        now - start_time
+                    )
+
+                    logger.info(
+                        "ORCA geometry optimisation converged "
+                        f"after {last_cycle or '?'} cycles "
+                        f"| elapsed {elapsed}"
+                    )
+
+                    return
+
+            # ---------------------------------------------------------
+            # Heartbeat
+            # ---------------------------------------------------------
+
+            if (
+                now - last_heartbeat
+                >= heartbeat_interval
+            ):
+                elapsed = self._format_elapsed(
+                    now - start_time
+                )
+
+                if last_cycle is None:
+                    logger.info(
+                        "ORCA still running "
+                        f"| elapsed {elapsed} "
+                        "| waiting for first optimisation cycle"
+                    )
+                else:
+                    logger.info(
+                        "ORCA still running "
+                        f"| OPT cycle {last_cycle} "
+                        f"| elapsed {elapsed}"
+                    )
+
+                last_heartbeat = now
+
+            stop_event.wait(2.0)
 
     def _norm(self, kw):
         return None if kw is None else str(kw).strip()
