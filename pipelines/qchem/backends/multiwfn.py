@@ -1,6 +1,9 @@
 import os
 import subprocess
 import shutil
+
+from pathlib import Path
+
 from backends.base import BaseBackend
 from pipeline.logger import setup_logger
 
@@ -11,46 +14,111 @@ logger = setup_logger(__name__, debug_mode=False, simple_format=True)
 
 class MultiwfnBackend(BaseBackend):
     def __init__(self, config=None):
-        self.config = config
-        self.executable_path = "/home/corey/local_software/Multiwfn_3.8_dev_bin_Linux/Multiwfn"
-        if not os.path.exists(self.executable_path):
-            raise FileNotFoundError(f"Multiwfn executable not found at: {self.executable_path}")
+        self.config = config or {}
 
-    def run_multiwfn(self, input_file, output_dir, ncpu=4, log_path=None, script_input=None):
-        # Ensure input file is in the output directory
-        input_name = os.path.basename(input_file)
-        input_path_in_output = os.path.join(output_dir, input_name)
-        
-        ncpu = self.config.get('qtaim', {}).get('ncpu', 4)
+        multiwfn_config = self.config.get("multiwfn", {})
+        self.executable_path = multiwfn_config.get("executable")
 
-        if not os.path.samefile(input_file, input_path_in_output):
-            shutil.copyfile(input_file, input_path_in_output)
-            
-        # Write custom settings.ini to boost the number of cores for intensive calculations
-        self._generate_settings_ini(ncpu, output_dir)
-        # Build the mwfn command
-        command = [self.executable_path, input_name]
-        logger.debug(f"Executing Multiwfn: {' '.join(command)} in {output_dir}")
+        if not self.executable_path:
+            raise ValueError(
+                "Multiwfn executable is not configured. "
+                "Add the following to the global YAML configuration:\n\n"
+                "multiwfn:\n"
+                "  executable: /path/to/Multiwfn"
+            )
+
+        self.executable_path = os.path.abspath(
+            os.path.expanduser(self.executable_path)
+        )
+
+        if not os.path.isfile(self.executable_path):
+            raise FileNotFoundError(
+                f"Multiwfn executable not found at: {self.executable_path}"
+            )
+
+        if not os.access(self.executable_path, os.X_OK):
+            raise PermissionError(
+                f"Multiwfn exists but is not executable: "
+                f"{self.executable_path}"
+            )
+
+        logger.debug(
+            f"Using Multiwfn executable: {self.executable_path}"
+        )
+
+    def run_multiwfn(
+        self,
+        input_file,
+        output_dir,
+        ncpu=4,
+        log_path=None,
+        script_input=None
+    ):
+        ncpu = int(ncpu)
+
+        input_path = Path(input_file).expanduser().resolve()
+        output_path = Path(output_dir).expanduser().resolve()
+
+        output_path.mkdir(
+            parents=True,
+            exist_ok=True,
+        )
+
+        if not input_path.is_file():
+            raise FileNotFoundError(
+                f"Multiwfn input file not found: {input_path}"
+            )
+
+        input_name = input_path.name
+        input_path_in_output = output_path / input_name
+
+        if input_path != input_path_in_output:
+            shutil.copy2(
+                input_path,
+                input_path_in_output,
+            )
+
+        self._generate_settings_ini(
+            ncpu,
+            str(output_path),
+        )
+
+        command = [
+            self.executable_path,
+            input_name,
+        ]
+
+        logger.debug(
+            f"Executing Multiwfn: {' '.join(command)} "
+            f"in {output_path} with {ncpu} threads"
+        )
 
         process = subprocess.Popen(
             command,
-            cwd=output_dir,
+            cwd=str(output_path),
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True
+            text=True,
         )
 
-        stdout, stderr = process.communicate(script_input)
+        stdout, stderr = process.communicate(
+            script_input
+        )
 
         if log_path:
+            log_path = Path(log_path).expanduser().resolve()
+
             with open(log_path, "w") as log_file:
                 log_file.write(stdout)
                 log_file.write("\n[stderr]\n")
                 log_file.write(stderr)
-        
+
         if process.returncode != 0:
-            raise RuntimeError(f"Multiwfn failed with exit code {process.returncode}")
+            raise RuntimeError(
+                f"Multiwfn failed with exit code "
+                f"{process.returncode}. See: {log_path}"
+            )
 
     def _generate_settings_ini(self, ncpu: int, output_dir: str):
         """
