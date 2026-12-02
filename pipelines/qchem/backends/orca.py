@@ -1,7 +1,6 @@
 import threading
 import time
 import re
-import sys
 from pathlib import Path
 import json
 import subprocess
@@ -78,6 +77,18 @@ class OrcaBackend:
                 raise FileNotFoundError(
                     f"OpenMPI path not found: {self.mpi_path}"
                 )
+
+        # -------------------------------------------------------------
+        # Default progress-reporting configuration
+        # -------------------------------------------------------------
+        self.default_progress_config = {
+            "heartbeat_seconds": 120,
+            "poll_seconds": 2.0,
+            "show_energy": True,
+            "show_convergence": True,
+            "show_scf_iterations": True,
+            "scf_warning_iterations": 40,
+        }
 
     def _export_molden(self, calc):
         """
@@ -426,11 +437,6 @@ class OrcaBackend:
         calc.input.memory = int(ram)
         return calc
 
-    def _print_progress(self, pct):
-        bar = int(pct / 4)
-        sys.stdout.write(f"\r[{'#' * bar}{'.' * (25 - bar)}] {pct:3d}%")
-        sys.stdout.flush()
-
     def _format_elapsed(self, seconds):
         seconds = int(seconds)
 
@@ -445,32 +451,392 @@ class OrcaBackend:
 
         return f"{seconds}s"
 
+    @staticmethod
+    def _parse_orca_float(value):
+        """
+        Parse a floating-point value from ORCA output.
+
+        Supports ordinary decimal notation and Fortran D exponents.
+        """
+        if value is None:
+            return None
+
+        try:
+            return float(
+                str(value).replace("D", "E").replace("d", "e")
+            )
+        except (TypeError, ValueError):
+            return None
+
+
+    def _extract_optimisation_cycles(self, text):
+        """
+        Return all geometry-optimization cycle numbers printed by ORCA.
+        """
+        return [
+            int(value)
+            for value in re.findall(
+                r"GEOMETRY OPTIMIZATION CYCLE\s+(\d+)",
+                text,
+                flags=re.IGNORECASE,
+            )
+        ]
+
+
+    def _extract_single_point_energies(self, text):
+        """
+        Return all final single-point energies currently present in
+        the ORCA output.
+        """
+        matches = re.findall(
+            r"FINAL SINGLE POINT ENERGY\s+"
+            r"([-+]?\d+(?:\.\d+)?(?:[EeDd][-+]?\d+)?)",
+            text,
+            flags=re.IGNORECASE,
+        )
+
+        energies = []
+
+        for match in matches:
+            energy = self._parse_orca_float(match)
+
+            if energy is not None:
+                energies.append(energy)
+
+        return energies
+
+
+    def _extract_latest_cycle_block(self, text, cycle):
+        """
+        Extract output associated with the latest occurrence of a
+        geometry-optimization cycle.
+
+        The block extends to the next optimization-cycle header, or to
+        the current end of the output file.
+        """
+        pattern = re.compile(
+            rf"GEOMETRY OPTIMIZATION CYCLE\s+{int(cycle)}\b"
+            rf"(.*?)(?="
+            rf"GEOMETRY OPTIMIZATION CYCLE\s+\d+\b"
+            rf"|\Z)",
+            flags=re.IGNORECASE | re.DOTALL,
+        )
+
+        matches = list(pattern.finditer(text))
+
+        if not matches:
+            return ""
+
+        return matches[-1].group(0)
+
+
+    def _extract_scf_iterations(self, cycle_block):
+        """
+        Estimate the number of SCF iterations in one optimization cycle.
+
+        ORCA normally prints rows beginning with an integer iteration
+        index in its SCF iteration table. We preferentially restrict the
+        search to the region between the SCF header and the final-energy
+        line.
+        """
+        if not cycle_block:
+            return None
+
+        scf_region_match = re.search(
+            r"SCF ITERATIONS(.*?)FINAL SINGLE POINT ENERGY",
+            cycle_block,
+            flags=re.IGNORECASE | re.DOTALL,
+        )
+
+        if scf_region_match:
+            scf_region = scf_region_match.group(1)
+        else:
+            scf_region = cycle_block
+
+        iteration_numbers = []
+
+        for line in scf_region.splitlines():
+            # Typical ORCA SCF rows start with an integer followed by
+            # several numeric columns. Requiring at least two subsequent
+            # numeric values avoids counting unrelated numbered output.
+            match = re.match(
+                r"^\s*(\d+)\s+"
+                r"[-+]?\d+(?:\.\d+)?(?:[EeDd][-+]?\d+)?\s+"
+                r"[-+]?\d+(?:\.\d+)?(?:[EeDd][-+]?\d+)?",
+                line,
+            )
+
+            if match:
+                iteration_numbers.append(
+                    int(match.group(1))
+                )
+
+        if not iteration_numbers:
+            return None
+
+        # ORCA commonly numbers SCF iterations from zero, so count
+        # distinct printed iterations rather than returning max + 1.
+        return len(set(iteration_numbers))
+
+    def _extract_latest_convergence(self, text):
+        """
+        Extract the most recent ORCA geometry convergence table.
+
+        Returns a dictionary keyed by:
+        - energy_change
+        - rms_gradient
+        - max_gradient
+        - rms_step
+        - max_step
+
+        Each entry contains:
+        value, threshold, converged
+        """
+        metric_patterns = {
+            "energy_change": (
+                r"Energy\s+change"
+            ),
+            "rms_gradient": (
+                r"RMS\s+gradient"
+            ),
+            "max_gradient": (
+                r"MAX\s+gradient"
+            ),
+            "rms_step": (
+                r"RMS\s+step"
+            ),
+            "max_step": (
+                r"MAX\s+step"
+            ),
+        }
+
+        matches_by_metric = {}
+
+        number_pattern = (
+            r"([-+]?\d+(?:\.\d+)?"
+            r"(?:[EeDd][-+]?\d+)?)"
+        )
+
+        for metric_name, label_pattern in metric_patterns.items():
+            pattern = re.compile(
+                rf"^\s*{label_pattern}\s+"
+                rf"{number_pattern}\s+"
+                rf"{number_pattern}"
+                rf"(?:\s+(YES|NO))?",
+                flags=re.IGNORECASE | re.MULTILINE,
+            )
+
+            matches = list(pattern.finditer(text))
+
+            if not matches:
+                continue
+
+            match = matches[-1]
+
+            value = self._parse_orca_float(
+                match.group(1)
+            )
+
+            threshold = self._parse_orca_float(
+                match.group(2)
+            )
+
+            explicit_status = match.group(3)
+
+            if value is None or threshold is None:
+                continue
+
+            if explicit_status is not None:
+                converged = (
+                    explicit_status.upper() == "YES"
+                )
+            else:
+                converged = abs(value) <= abs(threshold)
+
+            matches_by_metric[metric_name] = {
+                "value": value,
+                "threshold": threshold,
+                "converged": converged,
+            }
+
+        return matches_by_metric
+    
+    @staticmethod
+    def _format_convergence_metric(metric):
+        """
+        Format one parsed convergence criterion.
+        """
+        if not metric:
+            return None
+
+        status = "OK" if metric["converged"] else "not met"
+
+        return (
+            f"{metric['value']:.3e}/"
+            f"{metric['threshold']:.3e} "
+            f"{status}"
+        )
+
+
+    def _log_convergence_summary(self, convergence):
+        """
+        Log compact gradient, step, and criterion summaries.
+        """
+        if not convergence:
+            return
+
+        rms_gradient = self._format_convergence_metric(
+            convergence.get("rms_gradient")
+        )
+
+        max_gradient = self._format_convergence_metric(
+            convergence.get("max_gradient")
+        )
+
+        rms_step = self._format_convergence_metric(
+            convergence.get("rms_step")
+        )
+
+        max_step = self._format_convergence_metric(
+            convergence.get("max_step")
+        )
+
+        energy_change = self._format_convergence_metric(
+            convergence.get("energy_change")
+        )
+
+        if energy_change:
+            logger.info(
+                f"    energy change: {energy_change}"
+            )
+
+        gradient_parts = []
+
+        if rms_gradient:
+            gradient_parts.append(
+                f"RMS {rms_gradient}"
+            )
+
+        if max_gradient:
+            gradient_parts.append(
+                f"max {max_gradient}"
+            )
+
+        if gradient_parts:
+            logger.info(
+                "    gradient: "
+                + " | ".join(gradient_parts)
+            )
+
+        step_parts = []
+
+        if rms_step:
+            step_parts.append(
+                f"RMS {rms_step}"
+            )
+
+        if max_step:
+            step_parts.append(
+                f"max {max_step}"
+            )
+
+        if step_parts:
+            logger.info(
+                "    step:     "
+                + " | ".join(step_parts)
+            )
+
+        criteria = [
+            metric
+            for metric in convergence.values()
+            if isinstance(metric, dict)
+            and "converged" in metric
+        ]
+
+        if criteria:
+            n_converged = sum(
+                metric["converged"]
+                for metric in criteria
+            )
+
+            logger.info(
+                f"    convergence: "
+                f"{n_converged}/{len(criteria)} criteria met"
+            )
 
     def _monitor_logfile(
         self,
         logfile,
         stop_event,
-        heartbeat_interval=120,
+        progress_config=None,
     ):
         """
-        Monitor a running ORCA geometry optimisation.
+        Monitor a running ORCA geometry optimization.
 
         Reports:
-        - new optimisation cycles
-        - current electronic energy when available
-        - energy change between cycles
-        - periodic heartbeat when a cycle takes a long time
+        - new optimization cycles
+        - latest available electronic energy
+        - change in electronic energy
+        - SCF iteration count
+        - geometry convergence criteria
+        - periodic heartbeat during long cycles
 
-        Does not attempt to estimate percentage completion.
+        No percentage completion or ETA is estimated.
         """
+        config = dict(
+            self.default_progress_config
+        )
+
+        if progress_config:
+            config.update(progress_config)
+
+        heartbeat_interval = max(
+            10,
+            int(config.get(
+                "heartbeat_seconds",
+                120,
+            )),
+        )
+
+        poll_interval = max(
+            0.5,
+            float(config.get(
+                "poll_seconds",
+                2.0,
+            )),
+        )
+
+        show_energy = bool(
+            config.get("show_energy", True)
+        )
+
+        show_convergence = bool(
+            config.get("show_convergence", True)
+        )
+
+        show_scf_iterations = bool(
+            config.get(
+                "show_scf_iterations",
+                True,
+            )
+        )
+
+        scf_warning_iterations = max(
+            1,
+            int(config.get(
+                "scf_warning_iterations",
+                40,
+            )),
+        )
+
         start_time = time.monotonic()
         last_heartbeat = start_time
 
         last_cycle = None
         last_energy = None
+        convergence_reported = False
 
         while not stop_event.is_set():
-
             now = time.monotonic()
 
             if logfile.is_file():
@@ -478,43 +844,44 @@ class OrcaBackend:
                     errors="ignore"
                 )
 
-                # -----------------------------------------------------
-                # Geometry optimization cycle
-                # -----------------------------------------------------
-
-                cycle_matches = re.findall(
-                    r"GEOMETRY OPTIMIZATION CYCLE\s+(\d+)",
-                    text,
+                cycles = self._extract_optimisation_cycles(
+                    text
                 )
 
-                if cycle_matches:
-                    current_cycle = int(
-                        cycle_matches[-1]
-                    )
+                if cycles:
+                    current_cycle = cycles[-1]
 
                     if current_cycle != last_cycle:
-
                         elapsed = self._format_elapsed(
                             now - start_time
                         )
 
-                        # Find energies in the output accumulated so far.
-                        #
-                        # ORCA commonly writes:
-                        #
-                        # FINAL SINGLE POINT ENERGY   -xxx.xxxxx
-                        #
-                        energy_matches = re.findall(
-                            r"FINAL SINGLE POINT ENERGY\s+"
-                            r"(-?\d+\.\d+)",
-                            text,
+                        cycle_block = (
+                            self._extract_latest_cycle_block(
+                                text,
+                                current_cycle,
+                            )
                         )
 
-                        current_energy = None
+                        energies = (
+                            self._extract_single_point_energies(
+                                text
+                            )
+                        )
 
-                        if energy_matches:
-                            current_energy = float(
-                                energy_matches[-1]
+                        current_energy = (
+                            energies[-1]
+                            if energies
+                            else None
+                        )
+
+                        scf_iterations = None
+
+                        if show_scf_iterations:
+                            scf_iterations = (
+                                self._extract_scf_iterations(
+                                    cycle_block
+                                )
                             )
 
                         message = (
@@ -522,36 +889,64 @@ class OrcaBackend:
                             f"OPT cycle {current_cycle}"
                         )
 
-                        if current_energy is not None:
+                        if (
+                            show_energy
+                            and current_energy is not None
+                        ):
                             message += (
                                 f" | E = "
                                 f"{current_energy:.8f} Eh"
                             )
 
                             if last_energy is not None:
-                                delta_e = (
+                                delta_energy = (
                                     current_energy
                                     - last_energy
                                 )
 
                                 message += (
                                     f" | dE = "
-                                    f"{delta_e:+.6f} Eh"
+                                    f"{delta_energy:+.6f} Eh"
                                 )
 
-                            last_energy = current_energy
+                        if scf_iterations is not None:
+                            message += (
+                                f" | SCF {scf_iterations}"
+                            )
 
                         logger.info(message)
+
+                        if (
+                            scf_iterations is not None
+                            and scf_iterations
+                            >= scf_warning_iterations
+                        ):
+                            logger.warning(
+                                f"OPT cycle {current_cycle} "
+                                f"required {scf_iterations} "
+                                "SCF iterations"
+                            )
+
+                        if show_convergence:
+                            convergence = (
+                                self._extract_latest_convergence(
+                                    cycle_block
+                                )
+                            )
+
+                            self._log_convergence_summary(
+                                convergence
+                            )
+
+                        if current_energy is not None:
+                            last_energy = current_energy
 
                         last_cycle = current_cycle
                         last_heartbeat = now
 
-                # -----------------------------------------------------
-                # Convergence
-                # -----------------------------------------------------
-
                 if (
-                    "THE OPTIMIZATION HAS CONVERGED"
+                    not convergence_reported
+                    and "THE OPTIMIZATION HAS CONVERGED"
                     in text
                 ):
                     elapsed = self._format_elapsed(
@@ -559,16 +954,14 @@ class OrcaBackend:
                     )
 
                     logger.info(
-                        "ORCA geometry optimisation converged "
-                        f"after {last_cycle or '?'} cycles "
+                        "ORCA geometry optimisation "
+                        f"converged after "
+                        f"{last_cycle or '?'} cycles "
                         f"| elapsed {elapsed}"
                     )
 
+                    convergence_reported = True
                     return
-
-            # ---------------------------------------------------------
-            # Heartbeat
-            # ---------------------------------------------------------
 
             if (
                 now - last_heartbeat
@@ -582,7 +975,8 @@ class OrcaBackend:
                     logger.info(
                         "ORCA still running "
                         f"| elapsed {elapsed} "
-                        "| waiting for first optimisation cycle"
+                        "| waiting for first "
+                        "optimisation cycle"
                     )
                 else:
                     logger.info(
@@ -593,7 +987,7 @@ class OrcaBackend:
 
                 last_heartbeat = now
 
-            stop_event.wait(2.0)
+            stop_event.wait(poll_interval)
 
     def _norm(self, kw):
         return None if kw is None else str(kw).strip()
@@ -731,16 +1125,44 @@ class OrcaBackend:
         calc.write_input()
 
         logfile = Path(calc.working_dir) / f"{calc.basename}.out"
+        progress_config = step.get(
+            "progress",
+            {}
+        )
+
         stop_event = threading.Event()
-        t = threading.Thread(target=self._monitor_logfile, args=(logfile, stop_event))
-        t.start()
+
+        monitor_thread = threading.Thread(
+            target=self._monitor_logfile,
+            args=(
+                logfile,
+                stop_event,
+                progress_config,
+            ),
+            daemon=True,
+        )
+
+        monitor_thread.start()
 
         try:
+            method = step.get("method", "unknown")
+            basis = step.get("basis", "unknown")
+            ncpu = int(step.get("ncpu", 4))
+            ram = int(step.get("ram", 4000))
+
+            logger.info(
+                "ORCA geometry optimisation started "
+                f"| method {method} "
+                f"| basis {basis} "
+                f"| cores {ncpu} "
+                f"| maxcore {ram} MB"
+            )
+            
             calc.run()
 
         finally:
             stop_event.set()
-            t.join()
+            monitor_thread.join()
 
         orca_output = Path(calc.working_dir) / f"{calc.basename}.out"
 

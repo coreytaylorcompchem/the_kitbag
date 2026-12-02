@@ -10,14 +10,14 @@ from pipeline.logger import setup_logger
 
 logger = setup_logger(__name__, debug_mode=False, simple_format=True)
 
-def print_progress(iteration, width=30):
-    """
-    Very simple text progress bar (in-place).
-    """
-    filled = int(width * iteration / 100)
-    bar = "[" + "#" * filled + "-" * (width - filled) + "]"
-    sys.stdout.write(f"\r{bar} {iteration}%")
-    sys.stdout.flush()
+# def print_progress(iteration, width=30):
+#     """
+#     Very simple text progress bar (in-place).
+#     """
+#     filled = int(width * iteration / 100)
+#     bar = "[" + "#" * filled + "-" * (width - filled) + "]"
+#     sys.stdout.write(f"\r{bar} {iteration}%")
+#     sys.stdout.flush()
 
 
 # def ensure_job_directory(base_output_dir, base_name):
@@ -96,27 +96,27 @@ def run(backend, xyz_file, step_config, global_config=None):
     # The captured output may contain iteration info
     captured_text = stdout_capture.getvalue()
 
-    # --- PROGRESS BAR PARSING --------------------------------------------
-    # Try to count iterations from backend output
-    iterations = 0
+    # # --- PROGRESS BAR PARSING --------------------------------------------
+    # # Try to count iterations from backend output
+    # iterations = 0
 
-    # ORCA emits "GEOMETRY OPTIMIZATION CYCLE N"
-    orca_cycles = re.findall(r"GEOMETRY OPTIMIZATION CYCLE\s+(\d+)", captured_text)
-    if orca_cycles:
-        iterations = max(map(int, orca_cycles))
+    # # ORCA emits "GEOMETRY OPTIMIZATION CYCLE N"
+    # orca_cycles = re.findall(r"GEOMETRY OPTIMIZATION CYCLE\s+(\d+)", captured_text)
+    # if orca_cycles:
+    #     iterations = max(map(int, orca_cycles))
 
-    # Psi4 emits "@OptKing Iteration"
-    psi4_cycles = re.findall(r"@OptKing\s+Iteration\s+(\d+)", captured_text)
-    if psi4_cycles:
-        iterations = max(iterations, max(map(int, psi4_cycles)))
+    # # Psi4 emits "@OptKing Iteration"
+    # psi4_cycles = re.findall(r"@OptKing\s+Iteration\s+(\d+)", captured_text)
+    # if psi4_cycles:
+    #     iterations = max(iterations, max(map(int, psi4_cycles)))
 
-    # If we didn't find cycles, assume a single step
-    if iterations == 0:
-        iterations = 1
+    # # If we didn't find cycles, assume a single step
+    # if iterations == 0:
+    #     iterations = 1
 
-    # Print final progress bar to 100%
-    print_progress(100)
-    print("")  # newline
+    # # Print final progress bar to 100%
+    # print_progress(100)
+    # print("")  # newline
 
     # Append captured stdout to the log file
     with open(log_path, "a") as f:

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 import copy
 import os
 from pathlib import Path
@@ -249,9 +250,19 @@ def run_staged_workflow(input_file, config):
 
     batch_results = {}
 
-    for molecule in prepared_molecules:
+    batch_start_time = time.monotonic()
+    total_molecules = len(prepared_molecules)
+
+    for molecule_index, molecule in enumerate(
+        prepared_molecules,
+        start=1,
+    ):
+        molecule_start_time = time.monotonic()
+
         logger.info(
-            f"===== Starting molecule: {molecule.molecule_id} ====="
+            "===== Molecule "
+            f"{molecule_index}/{total_molecules}: "
+            f"{molecule.molecule_id} ====="
         )
 
         molecule_output_dir = (
@@ -298,6 +309,31 @@ def run_staged_workflow(input_file, config):
                 "output_directory": str(molecule_output_dir),
                 "error": str(exc),
             }
+        
+        molecule_elapsed = time.monotonic() - molecule_start_time
+
+        # logger.info(
+        #     "===== Finished molecule "
+        #     f"{molecule_index}/{total_molecules}: "
+        #     f"{molecule.molecule_id} "
+        #     f"| elapsed "
+        #     f"{int(molecule_elapsed // 60)}m "
+        #     f"{int(molecule_elapsed % 60):02d}s ====="
+        # )
+
+        status = batch_results[
+            molecule.molecule_id
+        ]["status"]
+
+        logger.info(
+            "===== Finished molecule "
+            f"{molecule_index}/{total_molecules}: "
+            f"{molecule.molecule_id} "
+            f"| status {status} "
+            f"| elapsed "
+            f"{int(molecule_elapsed // 60)}m "
+            f"{int(molecule_elapsed % 60):02d}s ====="
+        )
 
     n_complete = sum(
         result["status"] == "complete"
