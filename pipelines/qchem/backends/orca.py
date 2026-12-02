@@ -75,7 +75,9 @@ class OrcaBackend:
             )
 
             if not self.mpi_path.exists():
-                raise
+                raise FileNotFoundError(
+                    f"OpenMPI path not found: {self.mpi_path}"
+                )
 
     def _export_molden(self, calc):
         """
@@ -136,47 +138,277 @@ class OrcaBackend:
 
         return molden_path
 
-    def _wrap_result(self, calc, output):
-        prop_path = Path(calc.working_dir) / f"{calc.basename}.property.json"
-        if not prop_path.exists():
-            raise FileNotFoundError(f"Property JSON not found: {prop_path}")
+    @staticmethod
+    def _first_scalar(value):
+        """
+        Return the first numeric scalar found in nested JSON data.
+        """
+        if isinstance(value, (int, float)):
+            return float(value)
 
-        with open(prop_path, "r") as f:
-            data = json.load(f)
+        if isinstance(value, list):
+            for item in value:
+                scalar = OrcaBackend._first_scalar(item)
 
-        geoms = data.get("Geometries", [])
-        last = geoms[-1]
+                if scalar is not None:
+                    return scalar
 
-        energy = last.get("DFT_Energy", {}).get("finalEn") \
-            or last["Energy"][0]["totalEnergy"][0][0]
-        gibbs_energy = last.get("ThermalData", {}).get("GibbsFreeEnergy", energy)
+        if isinstance(value, dict):
+            for item in value.values():
+                scalar = OrcaBackend._first_scalar(item)
 
-        cart = last["Geometry"]["Coordinates"]["Cartesians"]
-        atoms = [row[0] for row in cart]
-        coords_bohr = np.array([row[1:] for row in cart], dtype=float)
-        BOHR_TO_ANG = 0.52917721092
-        coords = coords_bohr * BOHR_TO_ANG
+                if scalar is not None:
+                    return scalar
+
+        return None
+
+
+    def _extract_energy_from_geometry(self, geometry_record):
+        """
+        Extract an electronic energy from one OPI geometry record.
+
+        Returns None if that record contains no recognizable energy.
+        """
+        dft_energy = geometry_record.get("DFT_Energy")
+
+        if isinstance(dft_energy, dict):
+            for key in (
+                "finalEn",
+                "finalEnergy",
+                "totalEnergy",
+            ):
+                if key in dft_energy:
+                    value = self._first_scalar(dft_energy[key])
+
+                    if value is not None:
+                        return value
+
+        energy_block = geometry_record.get("Energy")
+
+        if energy_block is not None:
+            # Prefer the explicitly named total-energy entry.
+            if isinstance(energy_block, list):
+                for entry in energy_block:
+                    if isinstance(entry, dict):
+                        for key in (
+                            "totalEnergy",
+                            "finalEn",
+                            "finalEnergy",
+                        ):
+                            if key in entry:
+                                value = self._first_scalar(entry[key])
+
+                                if value is not None:
+                                    return value
+
+            elif isinstance(energy_block, dict):
+                for key in (
+                    "totalEnergy",
+                    "finalEn",
+                    "finalEnergy",
+                ):
+                    if key in energy_block:
+                        value = self._first_scalar(
+                            energy_block[key]
+                        )
+
+                        if value is not None:
+                            return value
+
+        return None
+
+
+    def _extract_final_energy(self, geometries):
+        """
+        Search optimization records from newest to oldest and return
+        the last available electronic energy.
+        """
+        for index in range(len(geometries) - 1, -1, -1):
+            energy = self._extract_energy_from_geometry(
+                geometries[index]
+            )
+
+            if energy is not None:
+                logger.debug(
+                    "Extracted final energy from geometry record "
+                    f"{index}."
+                )
+
+                return energy
+
+        available_keys = [
+            sorted(record.keys())
+            for record in geometries
+            if isinstance(record, dict)
+        ]
+
+        raise RuntimeError(
+            "Could not extract an electronic energy from any "
+            "geometry record in the ORCA property JSON. "
+            f"Geometry-record keys: {available_keys}"
+        )
+
+
+    def _extract_final_geometry_record(self, geometries):
+        """
+        Return the newest record containing Cartesian coordinates.
+        """
+        for index in range(len(geometries) - 1, -1, -1):
+            record = geometries[index]
+
+            try:
+                cartesians = (
+                    record["Geometry"]
+                    ["Coordinates"]
+                    ["Cartesians"]
+                )
+            except (KeyError, TypeError):
+                continue
+
+            if cartesians:
+                logger.debug(
+                    "Extracted final Cartesian geometry from record "
+                    f"{index}."
+                )
+
+                return record
+
+        available_keys = [
+            sorted(record.keys())
+            for record in geometries
+            if isinstance(record, dict)
+        ]
+
+        raise RuntimeError(
+            "Could not find Cartesian coordinates in any geometry "
+            "record in the ORCA property JSON. "
+            f"Geometry-record keys: {available_keys}"
+        )    
+
+    def _wrap_result(self, calc, output=None):
+        prop_path = (
+            Path(calc.working_dir)
+            / f"{calc.basename}.property.json"
+        )
+
+        if not prop_path.is_file():
+            raise FileNotFoundError(
+                f"Property JSON not found: {prop_path}"
+            )
+
+        try:
+            with prop_path.open("r") as file_handle:
+                data = json.load(file_handle)
+
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(
+                f"Property JSON is invalid or incomplete: {prop_path}"
+            ) from exc
+
+        geometries = data.get("Geometries")
+
+        if not isinstance(geometries, list) or not geometries:
+            raise RuntimeError(
+                "ORCA property JSON contains no geometry records: "
+                f"{prop_path}"
+            )
+
+        # The final energy and final Cartesian geometry do not
+        # necessarily occur in the same OPI JSON record.
+        energy = self._extract_final_energy(geometries)
+
+        geometry_record = self._extract_final_geometry_record(
+            geometries
+        )
+
+        thermal_data = geometry_record.get(
+            "ThermalData",
+            {}
+        )
+
+        gibbs_energy = energy
+
+        if isinstance(thermal_data, dict):
+            raw_gibbs = thermal_data.get(
+                "GibbsFreeEnergy"
+            )
+
+            if raw_gibbs is not None:
+                parsed_gibbs = self._first_scalar(
+                    raw_gibbs
+                )
+
+                if parsed_gibbs is not None:
+                    gibbs_energy = parsed_gibbs
+
+        cart = (
+            geometry_record["Geometry"]
+            ["Coordinates"]
+            ["Cartesians"]
+        )
+
+        if not isinstance(cart, list) or not cart:
+            raise RuntimeError(
+                "Final ORCA geometry contains no Cartesian "
+                f"coordinates: {prop_path}"
+            )
+
+        try:
+            atoms = [row[0] for row in cart]
+
+            coords_bohr = np.asarray(
+                [row[1:4] for row in cart],
+                dtype=float,
+            )
+
+        except (IndexError, TypeError, ValueError) as exc:
+            raise RuntimeError(
+                "Could not interpret Cartesian coordinates in "
+                f"{prop_path}"
+            ) from exc
+
+        if coords_bohr.shape != (len(atoms), 3):
+            raise RuntimeError(
+                "Unexpected Cartesian coordinate shape in "
+                f"{prop_path}: {coords_bohr.shape}"
+            )
+
+        bohr_to_angstrom = 0.52917721092
+        coords_angstrom = (
+            coords_bohr * bohr_to_angstrom
+        )
 
         xyz_lines = [
             str(len(atoms)),
-            "ORCA optimized geometry"
+            "ORCA optimized geometry",
         ]
 
-        for atom, (x, y, z) in zip(atoms, coords):
+        for atom, (x_coord, y_coord, z_coord) in zip(
+            atoms,
+            coords_angstrom,
+        ):
             xyz_lines.append(
-                f"{atom:<3s} {x: .10f} {y: .10f} {z: .10f}"
+                f"{atom:<3s} "
+                f"{x_coord: .10f} "
+                f"{y_coord: .10f} "
+                f"{z_coord: .10f}"
             )
 
-        geometry = "\n".join(xyz_lines) + "\n"        
+        geometry = "\n".join(xyz_lines) + "\n"
+
+        calculation_info = data.get(
+            "Calculation_Info",
+            {}
+        )
 
         return {
             "energy": energy,
             "gibbs_energy": gibbs_energy,
             "atoms": atoms,
-            "coords": coords.tolist(),
+            "coords": coords_angstrom.tolist(),
             "geometry": geometry,
-            "charge": data.get("Calculation_Info", {}).get("Charge"),
-            "multiplicity": data.get("Calculation_Info", {}).get("Mult"),
+            "charge": calculation_info.get("Charge"),
+            "multiplicity": calculation_info.get("Mult"),
         }
 
     def _make_calculator(self, xyz_file, basename, ncpu, ram, charge=0, mult=1, working_dir=None):
@@ -297,11 +529,44 @@ class OrcaBackend:
         job_dir.mkdir(parents=True, exist_ok=True)
 
         prop_json = job_dir / f"{job_name}.property.json"
-        if prop_json.exists():
-            logger.debug(f"Skipping completed optimisation for {job_name}")
-            # Parse and return existing results
-            fake_output = type("FakeOutput", (), {"working_dir": job_dir, "basename": job_name})
-            return self._wrap_result(fake_output, None)
+        if prop_json.is_file():
+            logger.info(
+                f"Using existing optimisation for {job_name}"
+            )
+
+            existing_calc = type(
+                "ExistingCalculation",
+                (),
+                {
+                    "working_dir": job_dir,
+                    "basename": job_name,
+                },
+            )()
+
+            result = self._wrap_result(
+                existing_calc,
+                None,
+            )
+
+            molden_path = (
+                job_dir / f"{job_name}.molden.input"
+            )
+
+            if not molden_path.is_file():
+                logger.info(
+                    "Existing optimisation has no Molden "
+                    "wavefunction; exporting it from GBW."
+                )
+
+                molden_path = self._export_molden(
+                    existing_calc
+                )
+
+            result["wfn_file"] = str(
+                molden_path.resolve()
+            )
+
+            return result
 
         calc = self._make_calculator(
             xyz_file,
@@ -322,9 +587,29 @@ class OrcaBackend:
         t = threading.Thread(target=self._monitor_logfile, args=(logfile, stop_event))
         t.start()
 
-        calc.run()  # run ORCA via OPI
-        stop_event.set()
-        t.join()
+        try:
+            calc.run()
+
+        finally:
+            stop_event.set()
+            t.join()
+
+        orca_output = Path(calc.working_dir) / f"{calc.basename}.out"
+
+        if not orca_output.is_file():
+            raise RuntimeError(
+                f"ORCA did not produce an output file: {orca_output}"
+            )
+
+        output_text = orca_output.read_text(
+            errors="replace"
+        )
+
+        if "ORCA TERMINATED NORMALLY" not in output_text:
+            raise RuntimeError(
+                "ORCA did not terminate normally. "
+                f"See output file: {orca_output}"
+            )
 
         calc.create_jsons()
 
@@ -351,7 +636,7 @@ class OrcaBackend:
         prop_json = job_dir / f"{job_name}.property.json"
         if prop_json.exists():
             logger.debug(
-                f"Using existing optimisation for {job_name}"
+                f"Using existing single-point calculation for {job_name}"
             )
 
             existing_calc = type(
@@ -404,5 +689,16 @@ class OrcaBackend:
 
         output = calc.get_output()
         output.parse()
-        
-        return self._wrap_result(calc, output)
+
+        result = self._wrap_result(
+            calc,
+            output,
+        )
+
+        molden_path = self._export_molden(calc)
+
+        result["wfn_file"] = str(
+            molden_path.resolve()
+        )
+
+        return result
