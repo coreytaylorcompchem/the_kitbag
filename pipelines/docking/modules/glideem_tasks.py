@@ -2934,12 +2934,10 @@ def analyse_glideem_campaign_landscape(
             result
         )
 
-    if len(
-        valid_results
-    ) < 2:
+    if not valid_results:
         raise RuntimeError(
-            "Campaign landscape analysis requires at least "
-            "two valid GlideEM structures."
+            "Campaign receptor alignment requires at least "
+            "one valid GlideEM structure."
         )
 
     # --------------------------------------------------
@@ -2973,6 +2971,129 @@ def analyse_glideem_campaign_landscape(
     reference_name = reference_result[
         "job_name"
     ]
+
+    # --------------------------------------------------
+    # Single-structure campaign
+    #
+    # No receptor alignment or cross-structure landscape
+    # analysis is required. The structure already defines
+    # the campaign coordinate frame, so write an identity
+    # transform for downstream combined MCSS exports and
+    # return early.
+    # --------------------------------------------------
+
+    if len(valid_results) == 1:
+        identity_rotation = np.eye(
+            3,
+            dtype=float,
+        )
+
+        identity_translation = np.zeros(
+            3,
+            dtype=float,
+        )
+
+        alignment_transforms_df = pd.DataFrame(
+            [
+                {
+                    "source_name": reference_name,
+                    "alignment_reference": reference_name,
+
+                    "rotation_00": float(
+                        identity_rotation[0, 0]
+                    ),
+                    "rotation_01": float(
+                        identity_rotation[0, 1]
+                    ),
+                    "rotation_02": float(
+                        identity_rotation[0, 2]
+                    ),
+                    "rotation_10": float(
+                        identity_rotation[1, 0]
+                    ),
+                    "rotation_11": float(
+                        identity_rotation[1, 1]
+                    ),
+                    "rotation_12": float(
+                        identity_rotation[1, 2]
+                    ),
+                    "rotation_20": float(
+                        identity_rotation[2, 0]
+                    ),
+                    "rotation_21": float(
+                        identity_rotation[2, 1]
+                    ),
+                    "rotation_22": float(
+                        identity_rotation[2, 2]
+                    ),
+
+                    "translation_x": float(
+                        identity_translation[0]
+                    ),
+                    "translation_y": float(
+                        identity_translation[1]
+                    ),
+                    "translation_z": float(
+                        identity_translation[2]
+                    ),
+
+                    # These extra columns are present in the
+                    # normal multi-structure transform table.
+                    # They are not required by the consensus
+                    # exporter, but retaining them keeps the
+                    # schema consistent.
+                    "fit_rmsd": 0.0,
+                    "n_retained_pocket_atoms": 0,
+                }
+            ]
+        )
+
+        alignment_transforms_file = (
+            output_dir
+            / "receptor_alignment_transforms.csv"
+        )
+
+        alignment_transforms_df.to_csv(
+            alignment_transforms_file,
+            index=False,
+        )
+
+        logger.info(
+            "Single-structure campaign: saved identity receptor "
+            "alignment transform for %s: %s",
+            reference_name,
+            alignment_transforms_file,
+        )
+
+        logger.info(
+            "Skipping cross-structure GlideEM landscape analysis "
+            "because only one valid structure is available."
+        )
+
+        return {
+            "pose_table": None,
+            "aligned_receptors": None,
+            "family_composition": None,
+            "family_support": None,
+            "ambiguity": None,
+            "alignment": None,
+            "target_density": None,
+            "between_structure_variability": None,
+            "mean_within_structure_variability": None,
+            "js_distances": None,
+            "variance_decomposition": None,
+            "second_level_composition": None,
+            "second_level_support": None,
+            "alternative_pose_comparison": None,
+            "second_level_pymol": None,
+            "ensemble_support": None,
+            "pocket_evidence": None,
+            "alignment_transforms": (
+                alignment_transforms_file
+            ),
+            "n_structures": 1,
+            "landscape_generated": False,
+        }
 
     reference_receptor = (
         read_first_structure(

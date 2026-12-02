@@ -32,6 +32,7 @@ logger = setup_logger(
 def collect_mcss_docking_scores(
     complex_jobs,
     poseviewers,
+    source_ligand_file: Path,
 ) -> pd.DataFrame:
     """
     Read every available MCSS PoseViewer and retain the best
@@ -39,6 +40,61 @@ def collect_mcss_docking_scores(
 
     This function does not use experimental activity.
     """
+
+    source_ligand_file = (
+        Path(
+            source_ligand_file
+        )
+        .expanduser()
+        .resolve()
+    )
+
+    if not source_ligand_file.is_file():
+        raise FileNotFoundError(
+            "Source activity ligand file not found: "
+            f"{source_ligand_file}"
+        )
+
+    smiles_by_compound = {}
+
+    for source_st in structure.StructureReader(
+        str(
+            source_ligand_file
+        )
+    ):
+        cid = compound_id(
+            source_st
+        )
+
+        smiles = smiles_value(
+            source_st
+        )
+
+        if cid is None:
+            continue
+
+        cid = str(
+            cid
+        )
+
+        if smiles is not None:
+            smiles = str(
+                smiles
+            ).strip()
+
+        if smiles:
+            smiles_by_compound[
+                cid
+            ] = smiles
+
+    logger.info(
+        "Loaded SMILES metadata for %d compounds "
+        "from source activity ligand file",
+        len(
+            smiles_by_compound
+        ),
+    )
+
     jobs_by_name = {
         job[
             "name"
@@ -159,8 +215,13 @@ def collect_mcss_docking_scores(
                         ]
                     ),
                     "compound_id": cid,
-                    "smiles": smiles_value(
-                        st
+                    "smiles": (
+                        smiles_by_compound.get(
+                            cid
+                        )
+                        or smiles_value(
+                            st
+                        )
                     ),
                     "glide_score": score,
                     "compound_pose_index": int(
@@ -224,6 +285,29 @@ def calculate_mcss_consensus_ranking(
     with equal weight.
     """
     working = dock_scores.copy()
+
+    # --------------------------------------------------
+    # Compound-level metadata
+    # --------------------------------------------------
+
+    smiles_lookup = (
+        working
+        .dropna(
+            subset=[
+                "smiles",
+            ]
+        )
+        .drop_duplicates(
+            subset=[
+                "compound_id",
+            ]
+        )
+        .set_index(
+            "compound_id"
+        )[
+            "smiles"
+        ]
+    )    
 
     working[
         "dock_rank"
@@ -371,6 +455,16 @@ def calculate_mcss_consensus_ranking(
             **structure_aggregations
         )
     )
+
+    structure_scores.insert(
+        1,
+        "smiles",
+        structure_scores[
+            "compound_id"
+        ].map(
+            smiles_lookup
+        ),
+    )    
 
     # --------------------------------------------------
     # Second level: aggregate equally across cryo-EM
@@ -1106,6 +1200,7 @@ def save_consensus_score_ranking_plot(
 def analyse_mcss_consensus(
     complex_jobs,
     poseviewers,
+    source_ligand_file: Path,
     output_dir: Path,
     alignment_transforms_file: Path,
     config: dict,
@@ -1196,6 +1291,7 @@ def analyse_mcss_consensus(
     dock_input = collect_mcss_docking_scores(
         complex_jobs=complex_jobs,
         poseviewers=poseviewers,
+        source_ligand_file=source_ligand_file,        
     )
 
     (
