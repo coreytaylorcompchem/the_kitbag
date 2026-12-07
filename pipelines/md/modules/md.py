@@ -90,15 +90,47 @@ class MDWorkflow:
             )
             self.load_prepared_system(output_dir)
 
-        if not hasattr(self, "platform"):
-            platform_name = self.config.get("setup_simulation", {}).get("platform", "CPU")
-            self.platform = Platform.getPlatformByName(platform_name)
+        # if not hasattr(self, "platform"):
+        #     platform_name = self.config.get("setup_simulation", {}).get("platform", "CPU")
+        #     self.platform = Platform.getPlatformByName(platform_name)
         
-        # Set GPU precision: "single", "mixed", or "double"
-        if self.platform.getName() in ["CUDA", "OpenCL"]:
-            self.platform.setPropertyDefaultValue("Precision", "mixed")
+        # # Set GPU precision: "single", "mixed", or "double"
+        # if self.platform.getName() in ["CUDA", "OpenCL"]:
+        #     self.platform.setPropertyDefaultValue("Precision", "mixed")
+
+        # cfg = self.config["setup_simulation"]
 
         cfg = self.config["setup_simulation"]
+
+        if not hasattr(self, "platform"):
+            platform_name = cfg.get("platform", "CPU")
+            self.platform = Platform.getPlatformByName(platform_name)
+
+        # Platform properties are passed when the OpenMM Context is created.
+        platform_properties = {}
+
+        if self.platform.getName() in {"CUDA", "OpenCL"}:
+            platform_properties["Precision"] = str(
+                cfg.get("precision", "mixed")
+            )
+
+            device_index = cfg.get("device_index")
+
+            if device_index is not None:
+                platform_properties["DeviceIndex"] = str(device_index)
+
+        logger.info(
+            f"OpenMM platform: {self.platform.getName()}"
+        )
+
+        if platform_properties:
+            logger.info(
+                "OpenMM platform properties: "
+                + ", ".join(
+                    f"{key}={value}"
+                    for key, value in platform_properties.items()
+                )
+            )        
 
         # -----------------------------
         # Hydrogen Mass Repartitioning helper
@@ -134,9 +166,40 @@ class MDWorkflow:
             self.topology,
             self.system,
             self.integrator,
-            self.platform
+            self.platform,
+            platform_properties
         )
         self.simulation.context.setPositions(self.positions)
+
+        context = self.simulation.context
+        context_platform = context.getPlatform()
+
+        logger.info(
+            f"OpenMM Context created using platform: "
+            f"{context_platform.getName()}"
+        )
+
+        for property_name in context_platform.getPropertyNames():
+            if property_name in {
+                "DeviceIndex",
+                "DeviceName",
+                "Precision",
+                "CudaCompiler",
+                "UseBlockingSync",
+                "DeterministicForces",
+                "UseCpuPme",
+            }:
+                try:
+                    property_value = context_platform.getPropertyValue(
+                        context,
+                        property_name
+                    )
+                    logger.info(
+                        f"OpenMM Context property: "
+                        f"{property_name}={property_value}"
+                    )
+                except Exception:
+                    pass
 
     @register_task("minimize", category='Molecular dynamics',
                    description="Configurable staged minimisation of protein systems.")

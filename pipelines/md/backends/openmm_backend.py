@@ -825,6 +825,7 @@ class OpenMMBackend:
                     output_path=oriented_pdb_path,
                     opm_pdb=opm_ref,
                     target_chain=opm_chain,
+                    z_offset=cfg.get("opm_z_offset", 0.0),
                     ligand_resnames=[ligand_resname] if has_ligand else None
                 )
 

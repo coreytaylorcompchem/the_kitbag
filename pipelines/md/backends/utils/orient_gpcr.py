@@ -3,7 +3,10 @@ import tempfile
 
 import requests
 import numpy as np
-from Bio.PDB import PDBParser, PDBIO
+from Bio.PDB import PDBParser, PDBIO, Superimposer
+from Bio.PDB.cealign import CEAligner
+
+from copy import deepcopy
 
 from pipeline.logger import setup_logger
 
@@ -82,6 +85,59 @@ def fetch_opm_pdb(opm_id, output_path):
         f.write(r.text)
     return output_path
 
+# def get_opm_membrane_boundaries(structure):
+#     """
+#     Extract membrane boundary planes from an OPM PDB structure.
+
+#     OPM structures contain dummy atoms defining the extracellular
+#     and intracellular membrane boundaries.
+
+#     Returns
+#     -------
+#     lower_z : float
+#         Lower membrane boundary in Angstrom.
+#     upper_z : float
+#         Upper membrane boundary in Angstrom.
+#     midplane_z : float
+#         Membrane midplane in Angstrom.
+#     """
+
+#     dummy_z = []
+
+#     for atom in structure.get_atoms():
+#         residue = atom.get_parent()
+
+#         if residue.resname.strip().upper() == "DUM":
+#             dummy_z.append(atom.coord[2])
+
+#     if not dummy_z:
+#         raise RuntimeError(
+#             "No DUM membrane-boundary atoms found in OPM structure"
+#         )
+
+#     dummy_z = np.asarray(dummy_z, dtype=float)
+
+#     lower = dummy_z[dummy_z < 0]
+#     upper = dummy_z[dummy_z > 0]
+
+#     if len(lower) == 0 or len(upper) == 0:
+#         raise RuntimeError(
+#             "Could not identify both OPM membrane boundary planes"
+#         )
+
+#     lower_z = float(np.median(lower))
+#     upper_z = float(np.median(upper))
+#     midplane_z = 0.5 * (lower_z + upper_z)
+
+#     logger.info(
+#         f"OPM membrane boundaries: "
+#         f"{lower_z:.2f} to {upper_z:.2f} A "
+#         f"(midplane={midplane_z:.2f} A, "
+#         f"thickness={upper_z - lower_z:.2f} A)"
+#     )
+
+#     return lower_z, upper_z, midplane_z
+
 def align_to_opm_reference(
     pdb_path,
     output_path,
@@ -89,6 +145,7 @@ def align_to_opm_reference(
     target_chain,
     opm_align_chain=None,
     ligand_resnames=None,
+    z_offset=0.0,
 ):
 
     # Resolve OPM reference
@@ -109,6 +166,10 @@ def align_to_opm_reference(
     mobile = parser.get_structure("mobile", pdb_path)
     ref = parser.get_structure("ref", ref_path)
 
+    # opm_lower_z, opm_upper_z, opm_midplane_z = (
+    #     get_opm_membrane_boundaries(ref)
+    # )
+
     # Default to same chain if not specified
     if opm_align_chain is None:
         opm_align_chain = target_chain
@@ -125,64 +186,182 @@ def align_to_opm_reference(
         and a.name == "CA"
     ]
 
+    # # Determine how the reference receptor is positioned relative
+    # # to the OPM membrane midplane.
+    # ref_ca_coords = np.array([
+    #     a.coord for a in ref_atoms
+    # ])
+
+    # ref_center_z = float(np.median(ref_ca_coords[:, 2]))
+
+    # ref_offset_from_membrane = (
+    #     ref_center_z - opm_midplane_z
+    # )
+
+    # logger.info(
+    #     f"OPM reference receptor Z centre: "
+    #     f"{ref_center_z:.2f} A"
+    # )
+
+    # logger.info(
+    #     f"OPM reference receptor offset from membrane midplane: "
+    #     f"{ref_offset_from_membrane:+.2f} A"
+    # )
+
+    # if len(mob_atoms) < 10 or len(ref_atoms) < 10:
+    #     raise RuntimeError("Not enough CA atoms for stable alignment")
+
     if len(mob_atoms) < 10 or len(ref_atoms) < 10:
         raise RuntimeError("Not enough CA atoms for stable alignment")
 
-    # Compute principal axes 
-    # def principal_axis(coords):
-    #     coords_centered = coords - coords.mean(axis=0)
-    #     _, _, vh = np.linalg.svd(coords_centered)
-    #     return vh[0]
+    # The downloaded OPM structure is already positioned in the
+    # OPM membrane coordinate frame, with the membrane centred
+    # around Z = 0.
+    #
+    # Use the median receptor CA position to capture the vertical
+    # placement of the OPM reference while reducing sensitivity
+    # to long loops and termini.
+    ref_ca_coords = np.array([
+        a.coord for a in ref_atoms
+    ])
 
-    def membrane_normal(coords):
-        coords_centered = coords - coords.mean(axis=0)
-        _, _, vh = np.linalg.svd(coords_centered)
+    ref_center_z = float(
+        np.median(ref_ca_coords[:, 2])
+    )
 
-        # smallest variance axis = membrane normal
-        axis = vh[-1]
+    logger.info(
+        f"OPM reference receptor median Z: "
+        f"{ref_center_z:.2f} A"
+    )    
 
-        return axis / np.linalg.norm(axis)
+    # ---------------------------------------------------------
+    # Structural alignment to OPM reference
+    # ---------------------------------------------------------
+    #
+    # Use combinatorial extension (CE) to align the GPCR
+    # structure onto the OPM-oriented reference receptor.
+    #
+    # Unlike PCA, this uses structural correspondence rather
+    # than assuming a principal component is the membrane axis.
+    #
+    # The transformation is subsequently applied to the entire
+    # mobile complex, preserving the GPCR-VHH interface.
+    # ---------------------------------------------------------
 
-    A = np.array([a.coord for a in mob_atoms])
-    B = np.array([a.coord for a in ref_atoms])
+    logger.info(
+        "Performing structural alignment to OPM reference"
+    )
 
-    axis_mobile = membrane_normal(A)
-    axis_ref = membrane_normal(B)
+    mobile_chain = mobile[0][target_chain]
+    reference_chain = ref[0][opm_align_chain]
 
-    # Ensure consistent direction
-    if np.dot(axis_mobile, axis_ref) < 0:
-        axis_mobile = -axis_mobile
+    # Create temporary structures containing only the GPCR chains.
+    # CEAligner requires a Structure or Model, not a Chain.
 
-    # Compute rotation (Rodrigues) ---
-    v = np.cross(axis_mobile, axis_ref)
-    s = np.linalg.norm(v)
+    from Bio.PDB import Structure, Model
 
-    if s < 1e-6:
-        R = np.eye(3)
-    else:
-        c = np.dot(axis_mobile, axis_ref)
-        vx = np.array([
-            [0, -v[2], v[1]],
-            [v[2], 0, -v[0]],
-            [-v[1], v[0], 0]
-        ])
-        R = np.eye(3) + vx + vx @ vx * ((1 - c) / (s**2))
+    mobile_structure = Structure.Structure("mobile_gpcr")
+    mobile_model = Model.Model(0)
+    mobile_structure.add(mobile_model)
+    mobile_model.add(deepcopy(mobile_chain))
 
-    # Apply rotation around COM 
-    all_coords = np.array([a.coord for a in mobile.get_atoms()])
-    com = all_coords.mean(axis=0)
+    reference_structure = Structure.Structure("reference_gpcr")
+    reference_model = Model.Model(0)
+    reference_structure.add(reference_model)
+    reference_model.add(deepcopy(reference_chain))
+
+    # Align the GPCR structures
+    aligner = CEAligner()
+
+    aligner.set_reference(reference_structure)
+
+    aligner.align(
+        mobile_structure,
+        transform=True
+    )
+
+    # Retrieve the aligned GPCR chain for transformation recovery
+    mobile_chain_copy = mobile_structure[0][target_chain]
+
+    logger.info(
+        f"CE structural alignment RMSD: "
+        f"{aligner.rms:.2f} A"
+    )
+
+    # Recover the rigid-body transformation by comparing
+    # the original GPCR coordinates with the CE-aligned copy.
+    #
+    # The two chains have identical atom ordering because
+    # one is a deep copy of the other.
+
+    original_atoms = list(mobile_chain.get_atoms())
+    aligned_atoms = list(mobile_chain_copy.get_atoms())
+
+    if len(original_atoms) != len(aligned_atoms):
+        raise RuntimeError(
+            "Atom count mismatch after CE alignment"
+        )
+
+    # Use CA atoms to recover the transformation.
+    original_ca = [
+        atom for atom in original_atoms
+        if atom.name == "CA"
+    ]
+
+    aligned_ca = [
+        atom for atom in aligned_atoms
+        if atom.name == "CA"
+    ]
+
+    if len(original_ca) != len(aligned_ca):
+        raise RuntimeError(
+            "CA atom count mismatch after CE alignment"
+        )
+
+    if len(original_ca) < 10:
+        raise RuntimeError(
+            "Insufficient CA atoms for rigid transformation"
+        )
+
+    sup = Superimposer()
+
+    # Fixed coordinates are the CE-aligned copy.
+    # Moving coordinates are the original GPCR.
+    sup.set_atoms(
+        aligned_ca,
+        original_ca
+    )
+
+    rotation, translation = sup.rotran
+
+    logger.info(
+        f"Rigid transformation recovery RMSD: "
+        f"{sup.rms:.6f} A"
+    )
+
+    if sup.rms > 0.01:
+        raise RuntimeError(
+            "Failed to recover CE rigid transformation"
+        )
+
+    # Apply the SAME transformation to every atom.
+    #
+    # This includes:
+    # - GPCR
+    # - VHH
+    # - Any bound ligand
+    #
+    # Bio.PDB uses row-vector coordinates:
+    # new_coord = old_coord @ rotation + translation
 
     for atom in mobile.get_atoms():
-        atom.coord = R @ (atom.coord - com)
+        atom.coord = (
+            atom.coord @ rotation + translation
+        )
 
-    # Center system at origin
-    # new_coords = np.array([a.coord for a in mobile.get_atoms()])
-    # new_com = new_coords.mean(axis=0)
-
-    # for atom in mobile.get_atoms():
-    #     atom.coord -= new_com
-
-    # Center GPCR TM bundle at membrane midplane (z = 0)
+    logger.info(
+        "Applied OPM structural alignment to entire complex"
+    )
 
     gpcr_ca = np.array([
         a.coord for a in mobile.get_atoms()
@@ -192,13 +371,76 @@ def align_to_opm_reference(
         )
     ])
 
-    z_mid = 0.5 * (
-        gpcr_ca[:, 2].max() +
-        gpcr_ca[:, 2].min()
+    target_center_z = float(
+        np.median(gpcr_ca[:, 2])
     )
 
+    target_z_shift = (
+        ref_center_z
+        - target_center_z
+        + z_offset
+    )
+
+    logger.info(
+        f"Applying OPM-derived Z translation: "
+        f"{target_z_shift:+.2f} A "
+        f"(manual offset={z_offset:+.2f} A)"
+    )
+
+    logger.info(
+        f"Applying OPM-derived Z translation: "
+        f"{target_z_shift:+.2f} A"
+    )
+
+    # Apply the same translation to the entire complex so that
+    # GPCR, VHH and any bound ligand remain rigidly associated.
     for atom in mobile.get_atoms():
-        atom.coord[2] -= z_mid
+        atom.coord[2] += target_z_shift
+
+    # Verify final placement
+    gpcr_ca_final = np.array([
+        a.coord for a in mobile.get_atoms()
+        if (
+            a.name == "CA"
+            and a.get_parent().get_parent().id == target_chain
+        )
+    ])
+
+    final_center_z = float(
+        np.median(gpcr_ca_final[:, 2])
+    )
+
+    expected_center_z = ref_center_z + z_offset
+
+    logger.info(
+        f"Expected final receptor median Z: "
+        f"{expected_center_z:.2f} Å"
+    )
+
+    logger.info(
+        f"Actual final receptor median Z: "
+        f"{final_center_z:.2f} Å"
+    )
+
+    if not np.isclose(
+        final_center_z,
+        expected_center_z,
+        atol=0.01
+    ):
+        raise RuntimeError(
+            "OPM Z-offset was not applied correctly"
+        )
+
+
+    logger.info(
+        f"Final target receptor median Z: "
+        f"{final_center_z:.2f} A"
+    )
+
+    logger.info(
+        f"OPM reference receptor median Z: "
+        f"{ref_center_z:.2f} A"
+    )    
 
     # Safety check 
     coords = np.array([a.coord for a in mobile.get_atoms()])
