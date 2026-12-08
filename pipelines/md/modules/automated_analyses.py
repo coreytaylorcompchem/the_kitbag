@@ -49,11 +49,14 @@ from MDAnalysis.lib.distances import distance_array
 from MDAnalysis.lib.mdamath import make_whole
 from MDAnalysis.analysis.hydrogenbonds.hbond_analysis import HydrogenBondAnalysis as HBA
 from MDAnalysis.transformations import unwrap, center_in_box, wrap
+from MDAnalysis.analysis.rms import rmsd
 
 from sklearn.preprocessing import StandardScaler
 from sklearn.decomposition import IncrementalPCA, PCA
 from sklearn.manifold import TSNE
 from sklearn.cluster import DBSCAN, AgglomerativeClustering
+
+from scipy.spatial import cKDTree
 
 from node2vec import Node2Vec
 import community as community_louvain
@@ -3559,3 +3562,2341 @@ class MMPBSATask:
             "results_csv": csv_file,
             "results_dat": output_prefix + ".dat",
         }
+
+@register_task(
+    "vhh_structural_descriptors",
+    category="Post-proc; traj analyses",
+    description=(
+        "Calculate VHH compatibility, ECL state, "
+        "ECL geometry and global receptor descriptors."
+    ),
+)
+class VHHStructuralDescriptorsTask:
+
+    def __init__(
+        self,
+        topology,
+        trajectory,
+        receptor_chains,
+        vhh_chains,
+        ecl_regions,
+        tm_regions=None,
+        contact_cutoff=4.5,
+        clash_cutoff=2.5,
+        intraloop_sequence_separation=3,
+        start=0,
+        stop=-1,
+        step=1,
+        output_dir="output_vhh_descriptors",
+    ):
+
+        self.topology = topology
+        self.trajectory = trajectory
+
+        self.receptor_chains = receptor_chains
+        self.vhh_chains = vhh_chains
+
+        self.ecl_regions = ecl_regions
+        self.tm_regions = tm_regions or {}
+
+        self.contact_cutoff = float(contact_cutoff)
+        self.clash_cutoff = float(clash_cutoff)
+
+        self.intraloop_sequence_separation = int(
+            intraloop_sequence_separation
+        )
+
+        self.start = start
+        self.stop = stop
+        self.step = step
+
+        self.output_dir = output_dir
+
+        os.makedirs(self.output_dir, exist_ok=True)
+
+        self.u = mda.Universe(
+            self.topology,
+            self.trajectory,
+        )
+
+        self.ref = mda.Universe(
+            self.topology,
+            self.trajectory,
+        )
+
+        self._prepare_selections()
+
+    # --------------------------------------------------
+    # Atom selections
+    # --------------------------------------------------
+
+    @staticmethod
+    def _chain_selection(chains):
+
+        if not chains:
+            raise ValueError("At least one chain must be specified.")
+
+        return "(" + " or ".join(
+            f"(segid {chain} or chainID {chain})"
+            for chain in chains
+        ) + ")"
+
+    @staticmethod
+    def _heavy_atoms(group):
+
+        return group.select_atoms(
+            "not name H* and not type H"
+        )
+
+    @staticmethod
+    def _ca_atoms(group):
+
+        return group.select_atoms("name CA")
+
+    @staticmethod
+    def _centroid(group):
+
+        return group.positions.mean(axis=0)
+
+    def _prepare_selections(self):
+
+        receptor_sel = self._chain_selection(
+            self.receptor_chains
+        )
+
+        vhh_sel = self._chain_selection(
+            self.vhh_chains
+        )
+
+        self.receptor = self.u.select_atoms(
+            f"({receptor_sel}) and protein"
+        )
+
+        self.vhh = self.u.select_atoms(
+            f"({vhh_sel}) and protein"
+        )
+
+        if not len(self.receptor):
+            raise ValueError("Receptor selection is empty.")
+
+        if not len(self.vhh):
+            raise ValueError("VHH selection is empty.")
+
+        self.receptor_ca = self._ca_atoms(
+            self.receptor
+        )
+
+        self.vhh_ca = self._ca_atoms(
+            self.vhh
+        )
+
+        if not len(self.receptor_ca) or not len(self.vhh_ca):
+            raise ValueError(
+                "Both receptor and VHH require C-alpha atoms."
+            )
+
+        self.receptor_heavy = self._heavy_atoms(
+            self.receptor
+        )
+
+        self.vhh_heavy = self._heavy_atoms(
+            self.vhh
+        )
+
+        # Reference selections use identical atom ordering.
+
+        self.ref_receptor_ca = self.ref.atoms[
+            self.receptor_ca.indices
+        ]
+
+        self.ref_vhh_ca = self.ref.atoms[
+            self.vhh_ca.indices
+        ]
+
+        # ECL selections.
+
+        self.ecl = {}
+
+        for name, bounds in self.ecl_regions.items():
+
+            if len(bounds) != 2:
+                raise ValueError(
+                    f"{name}: expected [start_resid, end_resid]"
+                )
+
+            first, last = bounds
+
+            if first > last:
+                raise ValueError(
+                    f"{name}: residue range is reversed."
+                )
+
+            group = self.receptor.select_atoms(
+                f"resid {first}:{last}"
+            )
+
+            ca = self._ca_atoms(group)
+
+            if len(ca) < 3:
+                raise ValueError(
+                    f"{name}: fewer than three CA atoms found."
+                )
+
+            self.ecl[name] = {
+                "all": group,
+                "heavy": self._heavy_atoms(group),
+                "ca": ca,
+            }
+
+        # Optional TM selections.
+
+        self.tm = {}
+
+        for name, bounds in self.tm_regions.items():
+
+            first, last = bounds
+
+            group = self.receptor.select_atoms(
+                f"resid {first}:{last} and name CA"
+            )
+
+            if not len(group):
+                raise ValueError(
+                    f"{name}: no CA atoms found."
+                )
+
+            self.tm[name] = group
+
+        logger.info(
+            "Prepared selections: receptor=%d atoms, "
+            "VHH=%d atoms, ECL regions=%s",
+            len(self.receptor),
+            len(self.vhh),
+            list(self.ecl),
+        )
+
+    # --------------------------------------------------
+    # Geometry utilities
+    # --------------------------------------------------
+
+    @staticmethod
+    def _distance(a, b):
+
+        return float(
+            np.linalg.norm(a - b)
+        )
+
+    @staticmethod
+    def _radius_of_gyration(positions):
+
+        centroid = positions.mean(axis=0)
+
+        return float(
+            np.sqrt(
+                np.mean(
+                    np.sum(
+                        (positions - centroid) ** 2,
+                        axis=1,
+                    )
+                )
+            )
+        )
+
+    @staticmethod
+    def _minimum_distance(group_a, group_b):
+
+        if not len(group_a) or not len(group_b):
+            return np.nan
+
+        tree = cKDTree(group_b.positions)
+
+        distances, _ = tree.query(
+            group_a.positions,
+            k=1,
+        )
+
+        return float(np.min(distances))
+
+    @staticmethod
+    def _atom_contact_count(group_a, group_b, cutoff):
+
+        if not len(group_a) or not len(group_b):
+            return 0
+
+        tree_a = cKDTree(group_a.positions)
+        tree_b = cKDTree(group_b.positions)
+
+        return int(
+            tree_a.count_neighbors(tree_b, cutoff)
+        )
+
+    @staticmethod
+    def _residue_contact_pairs(group_a, group_b, cutoff):
+
+        tree_a = cKDTree(group_a.positions)
+        tree_b = cKDTree(group_b.positions)
+
+        neighbours = tree_a.query_ball_tree(
+            tree_b,
+            cutoff,
+        )
+
+        pairs = set()
+
+        for i, indices in enumerate(neighbours):
+
+            atom_a = group_a[i]
+
+            for j in indices:
+
+                atom_b = group_b[j]
+
+                pairs.add(
+                    (
+                        int(atom_a.resid),
+                        int(atom_b.resid),
+                    )
+                )
+
+        return pairs
+
+    def _intraloop_contacts(self, ca):
+
+        positions = ca.positions
+
+        tree = cKDTree(positions)
+
+        pairs = tree.query_pairs(
+            self.contact_cutoff
+        )
+
+        count = 0
+
+        for i, j in pairs:
+
+            sequence_separation = abs(
+                int(ca[i].resid) -
+                int(ca[j].resid)
+            )
+
+            if (
+                sequence_separation
+                >= self.intraloop_sequence_separation
+            ):
+                count += 1
+
+        return count
+
+    @staticmethod
+    def _tip_atoms(ca):
+
+        # Operational definition:
+        # the middle three CA atoms in sequence order.
+
+        n = len(ca)
+
+        middle = n // 2
+
+        start = max(0, middle - 1)
+        stop = min(n, start + 3)
+
+        return ca[start:stop]
+
+    # --------------------------------------------------
+    # Reference preparation
+    # --------------------------------------------------
+
+    def _prepare_reference(self, first_frame):
+
+        self.ref.trajectory[first_frame]
+
+        self.reference_receptor = (
+            self.ref_receptor_ca.positions.copy()
+        )
+
+        self.reference_vhh_centroid = (
+            self._centroid(self.ref_vhh_ca)
+        )
+
+        self.reference_ecl = {}
+
+        for name, groups in self.ecl.items():
+
+            ref_ca = self.ref.atoms[
+                groups["ca"].indices
+            ]
+
+            ref_tip = self.ref.atoms[
+                self._tip_atoms(groups["ca"]).indices
+            ]
+
+            self.reference_ecl[name] = {
+                "ca": ref_ca.positions.copy(),
+                "centroid": self._centroid(ref_ca),
+                "tip": self._centroid(ref_tip),
+            }
+
+    # --------------------------------------------------
+    # VHH compatibility
+    # --------------------------------------------------
+
+    def _vhh_compatibility(self):
+
+        results = {}
+
+        results["interface_atom_contacts"] = (
+            self._atom_contact_count(
+                self.receptor_heavy,
+                self.vhh_heavy,
+                self.contact_cutoff,
+            )
+        )
+
+        results["interface_clashes"] = (
+            self._atom_contact_count(
+                self.receptor_heavy,
+                self.vhh_heavy,
+                self.clash_cutoff,
+            )
+        )
+
+        results["interface_min_distance_A"] = (
+            self._minimum_distance(
+                self.receptor_heavy,
+                self.vhh_heavy,
+            )
+        )
+
+        pairs = self._residue_contact_pairs(
+            self.receptor_heavy,
+            self.vhh_heavy,
+            self.contact_cutoff,
+        )
+
+        results["interface_residue_pairs"] = len(pairs)
+
+        for name, groups in self.ecl.items():
+
+            prefix = name.lower()
+
+            results[
+                f"{prefix}_vhh_atom_contacts"
+            ] = self._atom_contact_count(
+                groups["heavy"],
+                self.vhh_heavy,
+                self.contact_cutoff,
+            )
+
+            results[
+                f"{prefix}_vhh_min_distance_A"
+            ] = self._minimum_distance(
+                groups["heavy"],
+                self.vhh_heavy,
+            )
+
+            results[
+                f"{prefix}_vhh_residue_pairs"
+            ] = len(
+                self._residue_contact_pairs(
+                    groups["heavy"],
+                    self.vhh_heavy,
+                    self.contact_cutoff,
+                )
+            )
+
+        return results, pairs
+
+    # --------------------------------------------------
+    # ECL state and geometry
+    # --------------------------------------------------
+
+    def _ecl_descriptors(self):
+
+        results = {}
+
+        for name, groups in self.ecl.items():
+
+            prefix = name.lower()
+
+            ca = groups["ca"]
+
+            reference = self.reference_ecl[name]
+
+            centroid = self._centroid(ca)
+
+            tip = self._tip_atoms(ca)
+
+            tip_centroid = self._centroid(tip)
+
+            # ECL state.
+
+            results[f"{prefix}_rmsd_A"] = float(
+                rmsd(
+                    ca.positions,
+                    reference["ca"],
+                    center=False,
+                    superposition=False,
+                )
+            )
+
+            results[f"{prefix}_rg_A"] = (
+                self._radius_of_gyration(
+                    ca.positions
+                )
+            )
+
+            results[f"{prefix}_intraloop_contacts"] = (
+                self._intraloop_contacts(ca)
+            )
+
+            # Contacts with receptor excluding the loop itself.
+
+            other_receptor = self.receptor_heavy[
+                ~np.isin(
+                    self.receptor_heavy.indices,
+                    groups["heavy"].indices,
+                )
+            ]
+
+            results[
+                f"{prefix}_receptor_contacts"
+            ] = self._atom_contact_count(
+                groups["heavy"],
+                other_receptor,
+                self.contact_cutoff,
+            )
+
+            # ECL geometry.
+
+            results[
+                f"{prefix}_centroid_displacement_A"
+            ] = self._distance(
+                centroid,
+                reference["centroid"],
+            )
+
+            results[
+                f"{prefix}_tip_displacement_A"
+            ] = self._distance(
+                tip_centroid,
+                reference["tip"],
+            )
+
+            results[
+                f"{prefix}_tip_vhh_distance_A"
+            ] = self._minimum_distance(
+                tip,
+                self.vhh_heavy,
+            )
+
+            results[
+                f"{prefix}_tip_core_distance_A"
+            ] = self._distance(
+                tip_centroid,
+                self._centroid(self.receptor_ca),
+            )
+
+        return results
+
+    # --------------------------------------------------
+    # Global state
+    # --------------------------------------------------
+
+    def _global_descriptors(self):
+
+        results = {}
+
+        results["receptor_rmsd_A"] = float(
+            rmsd(
+                self.receptor_ca.positions,
+                self.reference_receptor,
+                center=False,
+                superposition=False,
+            )
+        )
+
+        vhh_centroid = self._centroid(
+            self.vhh_ca
+        )
+
+        receptor_centroid = self._centroid(
+            self.receptor_ca
+        )
+
+        results["vhh_centroid_displacement_A"] = (
+            self._distance(
+                vhh_centroid,
+                self.reference_vhh_centroid,
+            )
+        )
+
+        results["vhh_receptor_centroid_distance_A"] = (
+            self._distance(
+                vhh_centroid,
+                receptor_centroid,
+            )
+        )
+
+        if "TM3" in self.tm and "TM6" in self.tm:
+
+            results["tm3_tm6_distance_A"] = (
+                self._distance(
+                    self._centroid(self.tm["TM3"]),
+                    self._centroid(self.tm["TM6"]),
+                )
+            )
+
+        else:
+
+            results["tm3_tm6_distance_A"] = np.nan
+
+        return results
+
+    # --------------------------------------------------
+    # Main execution
+    # --------------------------------------------------
+
+    def run(self):
+
+        logger.info(
+            "Starting VHH structural descriptor analysis..."
+        )
+
+        frame_indices = list(
+            range(len(self.u.trajectory))[
+                slice(
+                    self.start,
+                    self.stop,
+                    self.step,
+                )
+            ]
+        )
+
+        if not frame_indices:
+            raise ValueError(
+                "No trajectory frames selected."
+            )
+
+        first_frame = frame_indices[0]
+
+        self._prepare_reference(first_frame)
+
+        # --------------------------------------------------
+        # Reconstruct continuous simulation time
+        # --------------------------------------------------
+
+        # MDAnalysis concatenates the DCD segments into a
+        # single trajectory with globally indexed frames.
+        #
+        # Individual DCD files may reset their timestamps,
+        # so use the global frame index and frame spacing.
+
+        dt_ps = float(self.u.trajectory.dt)
+
+        if not np.isfinite(dt_ps) or dt_ps <= 0:
+            raise ValueError(
+                f"Invalid trajectory frame spacing: {dt_ps} ps"
+            )
+
+        # Preserve the timestamp of the first trajectory frame.
+        self.u.trajectory[0]
+        initial_time_ps = float(self.u.trajectory.ts.time)
+
+        logger.info(
+            "Reconstructing continuous trajectory time: "
+            "dt=%.3f ps, initial_time=%.3f ps",
+            dt_ps,
+            initial_time_ps,
+        )
+
+        rows = []
+
+        contact_records = []
+
+        # Align using receptor CA atoms.
+        #
+        # This alignment changes only this task's Universe.
+        # Other post-processing tasks create their own Universes.
+
+        for frame_idx in frame_indices:
+
+            ts = self.u.trajectory[frame_idx]
+
+            # Continuous simulation time across DCD segments.
+            time_ns = (
+                initial_time_ps + frame_idx * dt_ps
+            ) / 1000.0
+
+            align.alignto(
+                self.receptor_ca,
+                self.ref_receptor_ca,
+                select="all",
+            )
+
+            row = {
+                "frame": int(frame_idx),
+                "time_ns": float(time_ns),
+            }
+
+            compatibility, pairs = (
+                self._vhh_compatibility()
+            )
+
+            row.update(compatibility)
+
+            row.update(
+                self._ecl_descriptors()
+            )
+
+            row.update(
+                self._global_descriptors()
+            )
+
+            rows.append(row)
+
+            for receptor_resid, vhh_resid in sorted(pairs):
+
+                contact_records.append(
+                    {
+                        "frame": int(frame_idx),
+                        "time_ns": float(time_ns),
+                        "receptor_resid": receptor_resid,
+                        "vhh_resid": vhh_resid,
+                    }
+                )
+
+        # --------------------------------------------------
+        # Save frame-level descriptors
+        # --------------------------------------------------
+
+        df = pd.DataFrame(rows)
+
+        descriptor_path = os.path.join(
+            self.output_dir,
+            "frame_descriptors.csv",
+        )
+
+        df.to_csv(
+            descriptor_path,
+            index=False,
+        )
+
+        # --------------------------------------------------
+        # Save residue contact data
+        # --------------------------------------------------
+
+        contacts_df = pd.DataFrame(
+            contact_records,
+            columns=[
+                "frame",
+                "time_ns",
+                "receptor_resid",
+                "vhh_resid",
+            ],
+        )
+
+        contacts_path = os.path.join(
+            self.output_dir,
+            "residue_contacts.csv",
+        )
+
+        contacts_df.to_csv(
+            contacts_path,
+            index=False,
+        )
+
+        # --------------------------------------------------
+        # Save descriptor summary
+        # --------------------------------------------------
+
+        summary = df.drop(
+            columns=["frame", "time_ns"]
+        ).describe().T
+
+        summary_path = os.path.join(
+            self.output_dir,
+            "descriptor_summary.csv",
+        )
+
+        summary.to_csv(summary_path)
+
+        # --------------------------------------------------
+        # Save metadata
+        # --------------------------------------------------
+
+        metadata = {
+            "topology": self.topology,
+            "trajectory": self.trajectory,
+            "receptor_chains": self.receptor_chains,
+            "vhh_chains": self.vhh_chains,
+            "ecl_regions": self.ecl_regions,
+            "tm_regions": self.tm_regions,
+            "contact_cutoff_A": self.contact_cutoff,
+            "clash_cutoff_A": self.clash_cutoff,
+            "intraloop_sequence_separation":
+                self.intraloop_sequence_separation,
+            "start": self.start,
+            "stop": self.stop,
+            "step": self.step,
+            "reference_frame": first_frame,
+            "n_frames": len(df),
+            "alignment": "receptor_CA",
+            "reference": "first_analysed_frame",
+            "time_reconstruction": {
+                "method": "global_frame_index",
+                "dt_ps": dt_ps,
+                "initial_time_ps": initial_time_ps,
+                "continuous_across_segments": True,
+            },
+        }
+
+        metadata_path = os.path.join(
+            self.output_dir,
+            "metadata.json",
+        )
+
+        with open(metadata_path, "w") as f:
+
+            json.dump(
+                metadata,
+                f,
+                indent=2,
+            )
+
+        logger.info(
+            "VHH descriptor analysis complete: %d frames",
+            len(df),
+        )
+
+        return {
+            "frame_descriptors": descriptor_path,
+            "residue_contacts": contacts_path,
+            "summary": summary_path,
+            "metadata": metadata_path,
+        }
+
+@register_task(
+    "vhh_replicate_analysis",
+    category="Post-proc; replicate analyses",
+    description=(
+        "Combine and visualise VHH structural descriptors "
+        "across independent MD replicates."
+    ),
+)
+class VHHReplicateAnalysisTask:
+
+    def __init__(
+        self,
+        replicates,
+        output_dir,
+        descriptor_subdir="vhh_structural_descriptors",
+        rolling_window=10,
+        top_contacts=30,
+        plot_descriptors="all",
+        dpi=200,
+        ensemble_plots=None,
+    ):
+
+        self.replicates = replicates
+        self.output_dir = output_dir
+        self.descriptor_subdir = descriptor_subdir
+
+        self.rolling_window = int(rolling_window)
+        self.top_contacts = int(top_contacts)
+        self.plot_descriptors = plot_descriptors
+        self.dpi = int(dpi)
+
+        self.ensemble_plots = ensemble_plots or {}
+
+        if not isinstance(self.replicates, dict) or not self.replicates:
+            raise ValueError(
+                "'replicates' must be a non-empty mapping."
+            )
+
+        if self.rolling_window < 1:
+            raise ValueError("rolling_window must be >= 1.")
+
+        if self.top_contacts < 1:
+            raise ValueError("top_contacts must be >= 1.")
+
+        if self.dpi < 1:
+            raise ValueError("dpi must be >= 1.")
+
+        if (
+            self.plot_descriptors != "all"
+            and not isinstance(self.plot_descriptors, list)
+        ):
+            raise TypeError(
+                "plot_descriptors must be 'all' or a list."
+            )
+
+        os.makedirs(self.output_dir, exist_ok=True)
+
+        # --------------------------------------------------
+        # Plot directory organisation
+        # --------------------------------------------------
+
+        self.plot_dir = os.path.join(
+            self.output_dir,
+            "plots",
+        )
+
+        self.plot_dirs = {}
+
+        for analysis_type in ["replicates", "ensemble"]:
+
+            for plot_type in [
+                "timeseries",
+                "distributions",
+                "summary",
+                "contacts",
+            ]:
+
+                path = os.path.join(
+                    self.plot_dir,
+                    analysis_type,
+                    plot_type,
+                )
+
+                os.makedirs(
+                    path,
+                    exist_ok=True,
+                )
+
+                self.plot_dirs[
+                    (analysis_type, plot_type)
+                ] = path
+
+    # ==========================================================
+    # Input loading
+    # ==========================================================
+
+    def _load_replicates(self):
+
+        descriptor_tables = []
+        contact_tables = []
+        metadata = {}
+
+        logger.info(
+            "Loading %d replicate datasets...",
+            len(self.replicates),
+        )
+
+        for replicate, directory in self.replicates.items():
+
+            analysis_dir = os.path.join(
+                directory,
+                self.descriptor_subdir,
+            )
+
+            descriptor_path = os.path.join(
+                analysis_dir,
+                "frame_descriptors.csv",
+            )
+
+            contact_path = os.path.join(
+                analysis_dir,
+                "residue_contacts.csv",
+            )
+
+            metadata_path = os.path.join(
+                analysis_dir,
+                "metadata.json",
+            )
+
+            required_files = [
+                descriptor_path,
+                contact_path,
+                metadata_path,
+            ]
+
+            for path in required_files:
+
+                if not os.path.isfile(path):
+                    raise FileNotFoundError(
+                        f"Missing file for {replicate}: {path}"
+                    )
+
+            df = pd.read_csv(descriptor_path)
+            contacts = pd.read_csv(contact_path)
+
+            with open(metadata_path, "r") as f:
+                meta = json.load(f)
+
+            required_columns = {"frame", "time_ns"}
+
+            if not required_columns.issubset(df.columns):
+                raise ValueError(
+                    f"{replicate}: missing frame/time columns."
+                )
+
+            if df.empty:
+                raise ValueError(
+                    f"{replicate}: descriptor table is empty."
+                )
+
+            if df["frame"].duplicated().any():
+                raise ValueError(
+                    f"{replicate}: duplicate frame identifiers."
+                )
+
+            if df[["frame", "time_ns"]].isna().any().any():
+                raise ValueError(
+                    f"{replicate}: missing frame/time values."
+                )
+
+            if not df["time_ns"].is_monotonic_increasing:
+                raise ValueError(
+                    f"{replicate}: time is not increasing."
+                )
+
+            if df["time_ns"].duplicated().any():
+                raise ValueError(
+                    f"{replicate}: duplicate timestamps."
+                )
+
+            if int(meta.get("n_frames", -1)) != len(df):
+                raise ValueError(
+                    f"{replicate}: metadata frame count "
+                    "does not match descriptor table."
+                )
+
+            required_contact_columns = {
+                "frame",
+                "receptor_resid",
+                "vhh_resid",
+            }
+
+            if not required_contact_columns.issubset(
+                contacts.columns
+            ):
+                raise ValueError(
+                    f"{replicate}: invalid contact table."
+                )
+
+            if not contacts.empty:
+
+                if contacts[
+                    ["frame", "receptor_resid", "vhh_resid"]
+                ].isna().any().any():
+                    raise ValueError(
+                        f"{replicate}: null contact identifiers."
+                    )
+
+                if not contacts["frame"].isin(df["frame"]).all():
+                    raise ValueError(
+                        f"{replicate}: contacts reference "
+                        "frames absent from descriptor table."
+                    )
+
+            df["replicate"] = replicate
+            contacts["replicate"] = replicate
+
+            descriptor_tables.append(df)
+            contact_tables.append(contacts)
+
+            metadata[replicate] = meta
+
+            logger.info(
+                "Loaded %s: %d frames, %d contact records",
+                replicate,
+                len(df),
+                len(contacts),
+            )
+
+        # ------------------------------------------------------
+        # Validate compatible descriptor definitions
+        # ------------------------------------------------------
+
+        reference = next(iter(metadata.values()))
+
+        compatibility_keys = [
+            "receptor_chains",
+            "vhh_chains",
+            "ecl_regions",
+            "tm_regions",
+            "contact_cutoff_A",
+            "clash_cutoff_A",
+            "intraloop_sequence_separation",
+            "alignment",
+            "reference",
+        ]
+
+        for replicate, meta in metadata.items():
+
+            for key in compatibility_keys:
+
+                if meta.get(key) != reference.get(key):
+                    raise ValueError(
+                        f"Incompatible metadata for {replicate}: "
+                        f"'{key}' differs between replicates."
+                    )
+
+        reference_columns = set(
+            descriptor_tables[0].columns
+        )
+
+        for replicate, df in zip(
+            self.replicates,
+            descriptor_tables,
+        ):
+
+            if set(df.columns) != reference_columns:
+                raise ValueError(
+                    f"{replicate}: descriptor columns differ "
+                    "from the first replicate."
+                )
+
+        # Ensure descriptor columns are numeric.
+        descriptor_columns = sorted(
+            reference_columns - {"frame", "time_ns", "replicate"}
+        )
+
+        for replicate, df in zip(
+            self.replicates,
+            descriptor_tables,
+        ):
+
+            for column in descriptor_columns:
+
+                if not pd.api.types.is_numeric_dtype(df[column]):
+                    raise TypeError(
+                        f"{replicate}: descriptor '{column}' "
+                        "is not numeric."
+                    )
+
+                values = df[column].to_numpy(dtype=float)
+
+                if not np.isfinite(values).all():
+                    raise ValueError(
+                        f"{replicate}: descriptor '{column}' "
+                        "contains NaN or infinite values."
+                    )
+
+        combined = pd.concat(
+            descriptor_tables,
+            ignore_index=True,
+        )
+
+        combined_contacts = pd.concat(
+            contact_tables,
+            ignore_index=True,
+        )
+
+        return combined, combined_contacts, metadata
+
+    # ==========================================================
+    # Descriptor statistics
+    # ==========================================================
+
+    @staticmethod
+    def _descriptor_columns(df):
+
+        excluded = {
+            "replicate",
+            "frame",
+            "time_ns",
+        }
+
+        return [
+            col
+            for col in df.select_dtypes(
+                include=[np.number]
+            ).columns
+            if col not in excluded
+        ]
+
+    def _calculate_statistics(self, df):
+
+        descriptors = self._descriptor_columns(df)
+
+        records = []
+
+        for replicate, group in df.groupby(
+            "replicate",
+            sort=False,
+        ):
+
+            for descriptor in descriptors:
+
+                values = group[descriptor].dropna()
+
+                records.append({
+                    "replicate": replicate,
+                    "descriptor": descriptor,
+                    "n_frames": len(values),
+                    "mean": values.mean(),
+                    "median": values.median(),
+                    "std": values.std(),
+                    "min": values.min(),
+                    "p05": values.quantile(0.05),
+                    "p25": values.quantile(0.25),
+                    "p75": values.quantile(0.75),
+                    "p95": values.quantile(0.95),
+                    "max": values.max(),
+                })
+
+        replicate_summary = pd.DataFrame(records)
+
+        # Between-replicate statistics.
+        #
+        # Each replicate contributes one mean value.
+        # Frames are not treated as independent replicates.
+
+        overall = (
+            replicate_summary
+            .groupby("descriptor")["mean"]
+            .agg(
+                n_replicates="count",
+                mean="mean",
+                std="std",
+                min="min",
+                max="max",
+            )
+            .reset_index()
+        )
+
+        overall = overall.rename(
+            columns={
+                "mean": "mean_of_replicate_means",
+                "std": "std_between_replicates",
+            }
+        )
+
+        return replicate_summary, overall
+
+    # ==========================================================
+    # Residue contact frequencies
+    # ==========================================================
+
+    def _calculate_contact_frequencies(
+        self,
+        descriptors,
+        contacts,
+    ):
+
+        records = []
+
+        frame_counts = (
+            descriptors
+            .groupby("replicate")
+            .size()
+            .to_dict()
+        )
+
+        # One residue pair contributes at most one contact
+        # per frame, irrespective of its atom-contact count.
+
+        unique_contacts = contacts.drop_duplicates(
+            subset=[
+                "replicate",
+                "frame",
+                "receptor_resid",
+                "vhh_resid",
+            ]
+        )
+
+        all_pairs = (
+            unique_contacts[
+                ["receptor_resid", "vhh_resid"]
+            ]
+            .drop_duplicates()
+        )
+
+        pair_counts = (
+            unique_contacts
+            .groupby(
+                [
+                    "replicate",
+                    "receptor_resid",
+                    "vhh_resid",
+                ]
+            )
+            .size()
+            .to_dict()
+        )
+
+        for replicate, n_frames in frame_counts.items():
+
+            for pair in all_pairs.itertuples(index=False):
+
+                receptor_resid = pair.receptor_resid
+                vhh_resid = pair.vhh_resid
+
+                count = pair_counts.get(
+                    (
+                        replicate,
+                        receptor_resid,
+                        vhh_resid,
+                    ),
+                    0,
+                )
+
+                records.append({
+                    "replicate": replicate,
+                    "receptor_resid": receptor_resid,
+                    "vhh_resid": vhh_resid,
+                    "contact_frames": count,
+                    "n_frames": n_frames,
+                    "frequency": count / n_frames,
+                })
+
+        frequencies = pd.DataFrame(
+            records,
+            columns=[
+                "replicate",
+                "receptor_resid",
+                "vhh_resid",
+                "contact_frames",
+                "n_frames",
+                "frequency",
+            ],
+        )
+
+        if frequencies.empty:
+
+            aggregate = pd.DataFrame(
+                columns=[
+                    "receptor_resid",
+                    "vhh_resid",
+                    "mean_frequency",
+                    "std_frequency",
+                    "min_frequency",
+                    "max_frequency",
+                ]
+            )
+
+            return frequencies, aggregate
+
+        aggregate = (
+            frequencies
+            .groupby(
+                ["receptor_resid", "vhh_resid"]
+            )["frequency"]
+            .agg(
+                mean_frequency="mean",
+                std_frequency="std",
+                min_frequency="min",
+                max_frequency="max",
+            )
+            .reset_index()
+        )
+
+        aggregate["std_frequency"] = (
+            aggregate["std_frequency"].fillna(0.0)
+        )
+
+        aggregate = aggregate.sort_values(
+            "mean_frequency",
+            ascending=False,
+        )
+
+        return frequencies, aggregate
+
+    # ==========================================================
+    # Time-series plots
+    # ==========================================================
+
+    def _plot_time_series(self, df, descriptors):
+
+        for descriptor in descriptors:
+
+            fig, ax = plt.subplots(
+                figsize=(12, 5)
+            )
+
+            for replicate, group in df.groupby(
+                "replicate",
+                sort=False,
+            ):
+
+                group = group.sort_values("time_ns")
+
+                ax.plot(
+                    group["time_ns"],
+                    group[descriptor],
+                    alpha=0.25,
+                    linewidth=0.8,
+                )
+
+                smoothed = (
+                    group[descriptor]
+                    .rolling(
+                        window=self.rolling_window,
+                        min_periods=1,
+                        center=True,
+                    )
+                    .mean()
+                )
+
+                ax.plot(
+                    group["time_ns"],
+                    smoothed,
+                    linewidth=1.8,
+                    label=replicate,
+                )
+
+            ax.set_xlabel("Simulation time (ns)")
+            ax.set_ylabel(descriptor)
+            ax.set_title(descriptor)
+
+            ax.legend(title="Replicate")
+
+            fig.tight_layout()
+
+            fig.savefig(
+                os.path.join(
+                    self.plot_dirs[("replicates", "timeseries")],
+                    f"timeseries_{descriptor}.png",
+                ),
+                dpi=self.dpi,
+            )
+
+            plt.close(fig)
+
+    def _plot_ensemble_time_series(
+        self,
+        df,
+        descriptors,
+        cfg,
+    ):
+
+        """
+        Plot ensemble-averaged time series across independent
+        MD replicates.
+
+        Each replicate is smoothed independently before
+        calculating ensemble statistics.
+
+        Outputs:
+            ensemble_timeseries_<descriptor>.png
+            ensemble_timeseries_<descriptor>.csv
+        """
+
+        statistic = cfg.get("statistic", "mean")
+        uncertainty = cfg.get("uncertainty", "std")
+
+        rolling_window = int(
+            cfg.get("rolling_window", 10)
+        )
+
+        min_replicates = int(
+            cfg.get("min_replicates", 2)
+        )
+
+        if statistic != "mean":
+            raise ValueError(
+                "Currently supported ensemble statistic: 'mean'."
+            )
+
+        if uncertainty != "std":
+            raise ValueError(
+                "Currently supported uncertainty: 'std'."
+            )
+
+        if rolling_window < 1:
+            raise ValueError(
+                "ensemble rolling_window must be >= 1."
+            )
+
+        if min_replicates < 2:
+            raise ValueError(
+                "ensemble min_replicates must be >= 2."
+            )
+
+        for descriptor in descriptors:
+
+            replicate_series = []
+
+            for replicate, group in df.groupby(
+                "replicate",
+                sort=False,
+            ):
+
+                group["time_ns"] = group["time_ns"].round(4)
+
+                # Smooth each replicate independently.
+                group["smoothed"] = (
+                    group[descriptor]
+                    .rolling(
+                        window=rolling_window,
+                        min_periods=1,
+                        center=True,
+                    )
+                    .mean()
+                )
+
+                replicate_series.append(
+                    group[
+                        ["replicate", "time_ns", "smoothed"]
+                    ]
+                )
+
+            combined = pd.concat(
+                replicate_series,
+                ignore_index=True,
+            )
+
+            # Group by matching simulation times.
+            ensemble = (
+                combined
+                .groupby("time_ns")["smoothed"]
+                .agg(
+                    mean="mean",
+                    std="std",
+                    n_replicates="count",
+                )
+                .reset_index()
+            )
+
+            ensemble = ensemble[
+                ensemble["n_replicates"] >= min_replicates
+            ].copy()
+
+            if ensemble.empty:
+
+                logger.warning(
+                    "No overlapping time points for %s",
+                    descriptor,
+                )
+
+                continue
+
+            ensemble["lower"] = (
+                ensemble["mean"] - ensemble["std"]
+            )
+
+            ensemble["upper"] = (
+                ensemble["mean"] + ensemble["std"]
+            )
+
+            # Save numerical ensemble results.
+            csv_path = os.path.join(
+                self.output_dir,
+                f"ensemble_timeseries_{descriptor}.csv",
+            )
+
+            ensemble.to_csv(
+                csv_path,
+                index=False,
+            )
+
+            # Plot.
+            fig, ax = plt.subplots(
+                figsize=(12, 5)
+            )
+
+            x = ensemble["time_ns"].to_numpy()
+
+            mean = ensemble["mean"].to_numpy()
+            lower = ensemble["lower"].to_numpy()
+            upper = ensemble["upper"].to_numpy()
+
+            ax.plot(
+                x,
+                mean,
+                color="tab:blue",
+                linewidth=2,
+                label="Replicate mean",
+            )
+
+            ax.fill_between(
+                x,
+                lower,
+                upper,
+                color="tab:blue",
+                alpha=0.25,
+                label="Mean ± 1 SD",
+            )
+
+            ax.set_xlabel(
+                "Simulation time (ns)"
+            )
+
+            ax.set_ylabel(descriptor)
+
+            ax.set_title(
+                f"Ensemble time series: {descriptor}"
+            )
+
+            ax.legend()
+
+            fig.tight_layout()
+
+            plot_path = os.path.join(
+                self.plot_dirs[("ensemble", "timeseries")],
+                f"ensemble_timeseries_{descriptor}.png",
+            )
+
+            fig.savefig(
+                plot_path,
+                dpi=self.dpi,
+            )
+
+            plt.close(fig)
+
+            logger.info(
+                "Saved ensemble plot: %s",
+                plot_path,
+            )
+
+    # ==========================================================
+    # Descriptor distributions
+    # ==========================================================
+
+    def _plot_distributions(self, df, descriptors):
+
+        for descriptor in descriptors:
+
+            fig, ax = plt.subplots(
+                figsize=(9, 5)
+            )
+
+            sns.boxplot(
+                data=df,
+                x="replicate",
+                y=descriptor,
+                ax=ax,
+                showfliers=False,
+            )
+
+            ax.set_title(
+                f"Replicate distributions: {descriptor}"
+            )
+
+            ax.set_xlabel("Replicate")
+            ax.set_ylabel(descriptor)
+
+            fig.tight_layout()
+
+            fig.savefig(
+                os.path.join(
+                    self.plot_dirs[("replicates", "distributions")],
+                    f"distribution_{descriptor}.png",
+                ),
+                dpi=self.dpi,
+            )
+
+            plt.close(fig)
+
+    # ==========================================================
+    # Replicate mean plots
+    # ==========================================================
+
+    def _plot_replicate_means(
+        self,
+        replicate_summary,
+        descriptors,
+    ):
+
+        for descriptor in descriptors:
+
+            subset = replicate_summary[
+                replicate_summary["descriptor"] == descriptor
+            ]
+
+            fig, ax = plt.subplots(
+                figsize=(8, 5)
+            )
+
+            x = np.arange(len(subset))
+
+            ax.scatter(
+                x,
+                subset["mean"],
+                s=70,
+                zorder=3,
+            )
+
+            overall_mean = subset["mean"].mean()
+
+            ax.axhline(
+                overall_mean,
+                linestyle="--",
+                color="black",
+                label="Mean of replicate means",
+            )
+
+            ax.set_xticks(x)
+            ax.set_xticklabels(subset["replicate"])
+
+            ax.set_xlabel("Replicate")
+            ax.set_ylabel(descriptor)
+
+            ax.set_title(
+                f"Replicate means: {descriptor}"
+            )
+
+            ax.legend()
+
+            fig.tight_layout()
+
+            fig.savefig(
+                os.path.join(
+                    self.plot_dirs[("replicates", "summary")],
+                    f"replicate_means_{descriptor}.png",
+                ),
+                dpi=self.dpi,
+            )
+
+            plt.close(fig)
+
+    # ==========================================================
+    # Contact heatmaps
+    # ==========================================================
+
+    def _plot_contact_heatmaps(
+        self,
+        frequencies,
+        aggregate,
+    ):
+
+        if aggregate.empty:
+            logger.warning(
+                "No residue contacts available for heatmaps."
+            )
+            return
+
+        top = aggregate.head(
+            self.top_contacts
+        )
+
+        top_pairs = list(
+            zip(
+                top["receptor_resid"],
+                top["vhh_resid"],
+            )
+        )
+
+        top_labels = [
+            f"{r}-{v}"
+            for r, v in top_pairs
+        ]
+
+        # Replicate-specific contact frequencies.
+
+        for replicate in self.replicates:
+
+            subset = frequencies[
+                frequencies["replicate"] == replicate
+            ]
+
+            lookup = {
+                (
+                    row.receptor_resid,
+                    row.vhh_resid,
+                ): row.frequency
+                for row in subset.itertuples()
+            }
+
+            values = [
+                lookup.get(pair, 0.0)
+                for pair in top_pairs
+            ]
+
+            fig, ax = plt.subplots(
+                figsize=(
+                    max(10, len(top_pairs) * 0.4),
+                    3,
+                )
+            )
+
+            sns.heatmap(
+                np.array(values)[None, :],
+                cmap="viridis",
+                vmin=0,
+                vmax=1,
+                xticklabels=top_labels,
+                yticklabels=[replicate],
+                cbar_kws={"label": "Contact frequency"},
+                ax=ax,
+            )
+
+            ax.set_xlabel(
+                "Receptor residue - VHH residue"
+            )
+
+            ax.set_title(
+                f"Contact frequencies: {replicate}"
+            )
+
+            plt.xticks(rotation=90)
+
+            fig.tight_layout()
+
+            fig.savefig(
+                os.path.join(
+                    self.plot_dirs[("replicates", "contacts")],
+                    f"contacts_{replicate}.png",
+                ),
+                dpi=self.dpi,
+            )
+
+            plt.close(fig)
+
+        # Combined replicate heatmap.
+
+        matrix = []
+
+        for replicate in self.replicates:
+
+            subset = frequencies[
+                frequencies["replicate"] == replicate
+            ]
+
+            lookup = {
+                (
+                    row.receptor_resid,
+                    row.vhh_resid,
+                ): row.frequency
+                for row in subset.itertuples()
+            }
+
+            matrix.append([
+                lookup.get(pair, 0.0)
+                for pair in top_pairs
+            ])
+
+        matrix = np.array(matrix)
+
+        fig, ax = plt.subplots(
+            figsize=(
+                max(12, len(top_pairs) * 0.4),
+                max(4, len(self.replicates) * 0.7),
+            )
+        )
+
+        sns.heatmap(
+            matrix,
+            cmap="viridis",
+            vmin=0,
+            vmax=1,
+            xticklabels=top_labels,
+            yticklabels=list(self.replicates),
+            cbar_kws={"label": "Contact frequency"},
+            ax=ax,
+        )
+
+        ax.set_xlabel(
+            "Receptor residue - VHH residue"
+        )
+
+        ax.set_ylabel("Replicate")
+
+        ax.set_title(
+            "Receptor-VHH contact frequencies across replicates"
+        )
+
+        plt.xticks(rotation=90)
+
+        fig.tight_layout()
+
+        fig.savefig(
+            os.path.join(
+                self.plot_dirs[("replicates", "contacts")],
+                "contact_frequency_comparison.png",
+            ),
+            dpi=self.dpi,
+        )
+
+        plt.close(fig)
+
+    # ==========================================================
+    # Main execution
+    # ==========================================================
+
+    def run(self):
+
+        logger.info(
+            "Starting VHH multi-replicate analysis..."
+        )
+
+        descriptors, contacts, metadata = (
+            self._load_replicates()
+        )
+
+        descriptor_columns = (
+            self._descriptor_columns(descriptors)
+        )
+
+        if self.plot_descriptors == "all":
+
+            plot_columns = descriptor_columns
+
+        else:
+
+            plot_columns = self.plot_descriptors
+
+            unknown = set(plot_columns) - set(
+                descriptor_columns
+            )
+
+            if unknown:
+                raise ValueError(
+                    f"Unknown descriptors requested: {unknown}"
+                )
+
+        # ------------------------------------------------------
+        # Calculate statistics
+        # ------------------------------------------------------
+
+        replicate_summary, overall_summary = (
+            self._calculate_statistics(descriptors)
+        )
+
+        contact_frequencies, aggregate_contacts = (
+            self._calculate_contact_frequencies(
+                descriptors,
+                contacts,
+            )
+        )
+
+        # ------------------------------------------------------
+        # Save numerical results
+        # ------------------------------------------------------
+
+        outputs = {
+            "combined_descriptors": os.path.join(
+                self.output_dir,
+                "combined_descriptors.csv",
+            ),
+            "replicate_summary": os.path.join(
+                self.output_dir,
+                "replicate_summary.csv",
+            ),
+            "overall_summary": os.path.join(
+                self.output_dir,
+                "overall_summary.csv",
+            ),
+            "contact_frequencies": os.path.join(
+                self.output_dir,
+                "contact_frequencies.csv",
+            ),
+            "aggregate_contacts": os.path.join(
+                self.output_dir,
+                "aggregate_contacts.csv",
+            ),
+            "metadata": os.path.join(
+                self.output_dir,
+                "replicate_metadata.json",
+            ),
+        }
+
+        descriptors.to_csv(
+            outputs["combined_descriptors"],
+            index=False,
+        )
+
+        replicate_summary.to_csv(
+            outputs["replicate_summary"],
+            index=False,
+        )
+
+        overall_summary.to_csv(
+            outputs["overall_summary"],
+            index=False,
+        )
+
+        contact_frequencies.to_csv(
+            outputs["contact_frequencies"],
+            index=False,
+        )
+
+        aggregate_contacts.to_csv(
+            outputs["aggregate_contacts"],
+            index=False,
+        )
+
+        with open(outputs["metadata"], "w") as f:
+
+            json.dump(
+                {
+                    "replicates": self.replicates,
+                    "source_metadata": metadata,
+                    "rolling_window": self.rolling_window,
+                    "top_contacts": self.top_contacts,
+                    "plot_descriptors": plot_columns,
+                },
+                f,
+                indent=2,
+            )
+
+        # ======================================================
+        # Replicate-level plots
+        # ======================================================
+
+        logger.info(
+            "Generating replicate time-series plots..."
+        )
+
+        self._plot_time_series(
+            descriptors,
+            plot_columns,
+        )
+
+        logger.info(
+            "Generating replicate distributions..."
+        )
+
+        self._plot_distributions(
+            descriptors,
+            plot_columns,
+        )
+
+        logger.info(
+            "Generating replicate summary plots..."
+        )
+
+        self._plot_replicate_means(
+            replicate_summary,
+            plot_columns,
+        )
+
+        logger.info(
+            "Generating replicate contact heatmaps..."
+        )
+
+        self._plot_contact_heatmaps(
+            contact_frequencies,
+            aggregate_contacts,
+        )
+
+
+        # ======================================================
+        # Ensemble-level plots
+        # ======================================================
+
+        if self.ensemble_plots.get("enabled", False):
+
+            logger.info(
+                "Generating ensemble time-series plots..."
+            )
+
+            self._plot_ensemble_time_series(
+                descriptors,
+                plot_columns,
+                self.ensemble_plots,
+            )
+
+            logger.info(
+                "Generating ensemble distributions..."
+            )
+
+            self._plot_ensemble_distributions(
+                descriptors,
+                plot_columns,
+            )
+
+            logger.info(
+                "Generating ensemble summary plots..."
+            )
+
+            self._plot_ensemble_summary(
+                replicate_summary,
+                plot_columns,
+            )
+
+            logger.info(
+                "Generating ensemble contact-frequency map..."
+            )
+
+            self._plot_ensemble_contact_heatmap(
+                aggregate_contacts,
+            )
+
+        return outputs
+
+    def _plot_ensemble_distributions(
+        self,
+        df,
+        descriptors,
+    ):
+
+        """
+        Plot pooled descriptor distributions across replicates.
+
+        Individual replicate means are overlaid to preserve
+        information about between-replicate variability.
+
+        Pooled frames are descriptive and are not treated as
+        statistically independent observations.
+        """
+
+        for descriptor in descriptors:
+
+            fig, ax = plt.subplots(
+                figsize=(10, 5)
+            )
+
+            values = df[descriptor].dropna()
+
+            if values.empty:
+                plt.close(fig)
+                continue
+
+            # --------------------------------------------------
+            # Pooled distribution
+            # --------------------------------------------------
+
+            sns.histplot(
+                values,
+                bins=40,
+                stat="density",
+                color="tab:blue",
+                alpha=0.35,
+                ax=ax,
+            )
+
+            # --------------------------------------------------
+            # Replicate means
+            # --------------------------------------------------
+
+            replicate_means = (
+                df.groupby("replicate")[descriptor]
+                .mean()
+            )
+
+            colors = plt.cm.tab10(
+                np.linspace(
+                    0,
+                    1,
+                    len(replicate_means),
+                )
+            )
+
+            for (replicate, mean), color in zip(
+                replicate_means.items(),
+                colors,
+            ):
+
+                ax.axvline(
+                    mean,
+                    color=color,
+                    linestyle="--",
+                    linewidth=1.5,
+                    label=f"{replicate} mean",
+                )
+
+            # --------------------------------------------------
+            # Ensemble mean
+            # --------------------------------------------------
+
+            ensemble_mean = replicate_means.mean()
+
+            ax.axvline(
+                ensemble_mean,
+                color="black",
+                linewidth=2.5,
+                label="Mean of replicate means",
+            )
+
+            ax.set_xlabel(descriptor)
+            ax.set_ylabel("Density")
+
+            ax.set_title(
+                f"Ensemble distribution: {descriptor}"
+            )
+
+            ax.legend()
+
+            fig.tight_layout()
+
+            output_path = os.path.join(
+                self.plot_dirs[("ensemble", "distributions")],
+                f"ensemble_distribution_{descriptor}.png",
+            )
+
+            fig.savefig(
+                output_path,
+                dpi=self.dpi,
+            )
+
+            plt.close(fig)
+
+    def _plot_ensemble_summary(
+        self,
+        replicate_summary,
+        descriptors,
+    ):
+
+        """
+        Plot ensemble descriptor means with between-replicate
+        standard deviations.
+
+        Each replicate contributes one mean value.
+        """
+
+        records = []
+
+        for descriptor in descriptors:
+
+            subset = replicate_summary[
+                replicate_summary["descriptor"] == descriptor
+            ]
+
+            if subset.empty:
+                continue
+
+            means = subset["mean"].dropna()
+
+            records.append({
+                "descriptor": descriptor,
+                "mean": means.mean(),
+                "std": means.std(ddof=1),
+                "n_replicates": len(means),
+            })
+
+        summary = pd.DataFrame(records)
+
+        if summary.empty:
+            return
+
+        # --------------------------------------------------
+        # Individual descriptor plots
+        # --------------------------------------------------
+
+        for row in summary.itertuples():
+
+            fig, ax = plt.subplots(
+                figsize=(6, 5)
+            )
+
+            error = (
+                row.std
+                if np.isfinite(row.std)
+                else 0.0
+            )
+
+            ax.errorbar(
+                [0],
+                [row.mean],
+                yerr=[error],
+                fmt="o",
+                markersize=9,
+                capsize=6,
+                linewidth=2,
+                color="tab:blue",
+            )
+
+            ax.set_xlim(-0.5, 0.5)
+
+            ax.set_xticks([0])
+            ax.set_xticklabels(["Ensemble"])
+
+            ax.set_ylabel(row.descriptor)
+
+            ax.set_title(
+                f"{row.descriptor}\n"
+                f"Mean ± SD across {row.n_replicates} replicates"
+            )
+
+            fig.tight_layout()
+
+            output_path = os.path.join(
+                self.plot_dirs[("ensemble", "summary")],
+                f"ensemble_summary_{row.descriptor}.png",
+            )
+
+            fig.savefig(
+                output_path,
+                dpi=self.dpi,
+            )
+
+            plt.close(fig)
+    
+    def _plot_ensemble_contact_heatmap(
+        self,
+        aggregate_contacts,
+    ):
+
+        """
+        Plot the mean receptor-VHH residue contact frequency
+        across independent replicates.
+
+        Rows: receptor residues
+        Columns: VHH residues
+        Values: mean contact frequency across replicates
+        """
+
+        if aggregate_contacts.empty:
+
+            logger.warning(
+                "No aggregate contacts available."
+            )
+
+            return
+
+        matrix = aggregate_contacts.pivot(
+            index="receptor_resid",
+            columns="vhh_resid",
+            values="mean_frequency",
+        )
+
+        matrix = matrix.fillna(0.0)
+
+        matrix = matrix.sort_index(
+            axis=0
+        ).sort_index(
+            axis=1
+        )
+
+        # --------------------------------------------------
+        # Plot
+        # --------------------------------------------------
+
+        fig_width = max(
+            10,
+            matrix.shape[1] * 0.3,
+        )
+
+        fig_height = max(
+            7,
+            matrix.shape[0] * 0.3,
+        )
+
+        fig, ax = plt.subplots(
+            figsize=(fig_width, fig_height)
+        )
+
+        sns.heatmap(
+            matrix,
+            cmap="viridis",
+            vmin=0,
+            vmax=1,
+            cbar_kws={
+                "label": "Mean contact frequency"
+            },
+            ax=ax,
+        )
+
+        ax.set_xlabel(
+            "VHH residue"
+        )
+
+        ax.set_ylabel(
+            "GPR75 residue"
+        )
+
+        ax.set_title(
+            "Ensemble receptor-VHH contact frequency"
+        )
+
+        fig.tight_layout()
+
+        output_path = os.path.join(
+            self.plot_dirs[("ensemble", "contacts")],
+            "ensemble_contact_frequency_map.png",
+        )
+
+        fig.savefig(
+            output_path,
+            dpi=self.dpi,
+            bbox_inches="tight",
+        )
+
+        plt.close(fig)
+
+        logger.info(
+            "Saved ensemble contact map: %s",
+            output_path,
+        )

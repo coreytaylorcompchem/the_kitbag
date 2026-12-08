@@ -26,6 +26,7 @@ def run_basic_md_workflow(config: dict):
         "heat_and_equilibrate": workflow.heat_and_equilibrate,
         "production": workflow.production,
         "post_processing": post_workflow.post_processing,
+        "replicate_analysis": post_workflow.replicate_analysis,
     }
 
     context = {}
