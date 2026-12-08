@@ -15,6 +15,8 @@ from modules.automated_analyses import (
     TemporalMotifPersistenceTask,     
     NetworkEmbeddingAnalysisTask,    
     ProteinProteinNetworkEmbeddingTask,
+    VHHStructuralDescriptorsTask,
+    VHHReplicateAnalysisTask,
     MMPBSATask,
 )
 from pipeline.logger import setup_logger
@@ -285,6 +287,29 @@ class MDPostProcessingWorkflow:
         traj_analysis_cfg = post_cfg.get("trajectory_analysis", {})
         time_series = traj_analysis_cfg.get("time_series", [])
 
+        logger.info(
+            "Post-processing trajectory_analysis config: %s",
+            traj_analysis_cfg,
+        )
+
+        logger.info(
+            "Requested time-series analyses: %s",
+            time_series,
+        )
+
+        if not isinstance(time_series, list):
+            raise TypeError(
+                "'post_processing.trajectory_analysis.time_series' "
+                "must be a list."
+            )
+
+        if not time_series:
+            logger.warning(
+                "No time-series analyses requested. "
+                "Check post_processing.trajectory_analysis.time_series."
+            )
+
+
         if "rmsd" in time_series:
             logger.info("Next stage:: RMSD analysis...")
             rmsd_outdir = os.path.join(output_dir, "rmsd")
@@ -338,7 +363,71 @@ class MDPostProcessingWorkflow:
                 output_dir=interactions_outdir,
             )
             results["interactions"] = interactions_task.run()
-        
+
+        if "vhh_structural_descriptors" in time_series:
+
+            logger.info(
+                "Next stage:: VHH structural descriptor analysis..."
+            )
+
+            vhh_cfg = post_cfg.get(
+                "vhh_structural_descriptors",
+                {}
+            )
+
+            vhh_outdir = os.path.join(
+                output_dir,
+                "vhh_structural_descriptors"
+            )
+
+            os.makedirs(
+                vhh_outdir,
+                exist_ok=True
+            )
+
+            task = VHHStructuralDescriptorsTask(
+
+                topology=topology,
+
+                trajectory=wrapped_trajectories or trajectories,
+
+                receptor_chains=vhh_cfg["receptor_chains"],
+
+                vhh_chains=vhh_cfg["vhh_chains"],
+
+                ecl_regions=vhh_cfg["ecl_regions"],
+
+                tm_regions=vhh_cfg.get(
+                    "tm_regions",
+                    {}
+                ),
+
+                contact_cutoff=vhh_cfg.get(
+                    "contact_cutoff",
+                    4.5
+                ),
+
+                clash_cutoff=vhh_cfg.get(
+                    "clash_cutoff",
+                    2.5
+                ),
+
+                intraloop_sequence_separation=vhh_cfg.get(
+                    "intraloop_sequence_separation",
+                    3
+                ),
+
+                start=start,
+                stop=stop,
+                step=step,
+
+                output_dir=vhh_outdir,
+
+            )
+
+            results["vhh_structural_descriptors"] = task.run()
+
+
         if "protein_protein_interactions" in time_series:
             logger.info("Next stage:: protein–protein interaction analysis...")
 
@@ -666,5 +755,88 @@ class MDPostProcessingWorkflow:
             logger.info(
                 "MM/PBSA disabled - skipping."
             )
+
+        return results
+
+    def replicate_analysis(self):
+
+        """
+        Combine previously calculated VHH structural descriptors
+        across independent MD replicates.
+
+        Does not require topology or trajectory loading.
+        """
+
+        cfg = self.config.get(
+            "replicate_analysis",
+            {}
+        )
+
+        if not cfg:
+            raise ValueError(
+                "Missing 'replicate_analysis' configuration."
+            )
+
+        replicates = cfg.get("replicates")
+
+        if not replicates:
+            raise ValueError(
+                "No replicate directories specified under "
+                "'replicate_analysis.replicates'."
+            )
+
+        output_dir = cfg.get(
+            "output_dir",
+            "output_vhh_replicates",
+        )
+
+        logger.info(
+            "Starting replicate analysis for: %s",
+            list(replicates),
+        )
+
+        task = VHHReplicateAnalysisTask(
+
+            replicates=replicates,
+
+            output_dir=output_dir,
+
+            descriptor_subdir=cfg.get(
+                "descriptor_subdir",
+                "vhh_structural_descriptors",
+            ),
+
+            rolling_window=cfg.get(
+                "rolling_window",
+                10,
+            ),
+
+            top_contacts=cfg.get(
+                "top_contacts",
+                30,
+            ),
+
+            plot_descriptors=cfg.get(
+                "plot_descriptors",
+                "all",
+            ),
+
+            dpi=cfg.get(
+                "dpi",
+                200,
+            ),
+
+            ensemble_plots=cfg.get(
+                "ensemble_plots",
+                {}
+            ),
+        )
+
+        results = task.run()
+
+        logger.info(
+            "Replicate analysis completed: %s",
+            output_dir,
+        )
 
         return results
