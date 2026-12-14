@@ -43,7 +43,7 @@ def retrieve_chembl_assays(config, data=None):
     meta = r.json()
 
     total = meta["page_meta"]["total_count"]
-    pages = (total // LIMIT) + 1
+    pages = (total + LIMIT - 1) // LIMIT
 
     def fetch_page(page):
 
@@ -58,7 +58,7 @@ def retrieve_chembl_assays(config, data=None):
 
     results = []
 
-    with ThreadPoolExecutor(max_workers=16) as executor:
+    with ThreadPoolExecutor(max_workers=4) as executor:
 
         futures = [executor.submit(fetch_page, p) for p in range(pages)]
 
@@ -119,168 +119,687 @@ def filter_assays_by_keywords(config, assays=None):
     description="Retrieve activity records for selected assays"
 )
 def retrieve_assay_activities(config, assay_ids=None):
+    """
+    Retrieve ChEMBL activities with:
+
+      - bounded concurrency
+      - explicit request timeouts
+      - retries with exponential backoff
+      - pagination validation
+      - per-batch disk checkpoints
+      - resumable downloads
+      - explicit failure on incomplete retrieval
+
+    A checkpoint is written only after an entire batch,
+    including all its pages, has completed successfully.
+    """
+
+    import hashlib
+    import random
+    from urllib.parse import urljoin
 
     if isinstance(assay_ids, dict) and "assay_ids" in assay_ids:
         assay_ids = assay_ids["assay_ids"]
 
-    BATCH_SIZE = config.get("batch_size", 50)
-    MAX_CONCURRENT_REQUESTS = config.get("max_concurrent_requests", 10)
+    if not isinstance(assay_ids, dict):
+        raise ValueError(
+            "retrieve_assay_activities expected a dictionary "
+            "of assay categories and assay IDs"
+        )
+
+    # ---------------------------------------------------------
+    # Configuration
+    # ---------------------------------------------------------
+
+    BATCH_SIZE = int(config.get("batch_size", 50))
+
+    MAX_CONCURRENT_REQUESTS = int(
+        config.get("max_concurrent_requests", 4)
+    )
+
+    MAX_RETRIES = int(
+        config.get("chembl_max_retries", 6)
+    )
+
+    REQUEST_TIMEOUT = float(
+        config.get("chembl_request_timeout", 120)
+    )
+
+    CONNECT_TIMEOUT = float(
+        config.get("chembl_connect_timeout", 30)
+    )
+
+    READ_TIMEOUT = float(
+        config.get("chembl_read_timeout", 90)
+    )
+
+    BASE_DELAY = float(
+        config.get("chembl_retry_base_delay", 2)
+    )
+
     targets = config.get("targets", {})
 
-    BASE_URL = "https://www.ebi.ac.uk/chembl/api/data/activity.json"
+    BASE_URL = (
+        "https://www.ebi.ac.uk/chembl/api/data/activity.json"
+    )
 
-    def build_url(batch):
-        assay_filter = f"assay_chembl_id__in={','.join(batch)}"
-        fields = "activity_id,assay_chembl_id,molecule_chembl_id,standard_type,standard_units,relation,standard_value,target_chembl_id"
-        url = f"{BASE_URL}?{assay_filter}&only={fields}&limit=1000"
-        return url
+    OUTPUT_DIR = config.get(
+        "output", {}
+    ).get(
+        "directory",
+        "outputs/adme"
+    )
+
+    CACHE_DIR = os.path.join(
+        OUTPUT_DIR,
+        "_activity_checkpoints"
+    )
+
+    os.makedirs(CACHE_DIR, exist_ok=True)
+
+    if BATCH_SIZE <= 0:
+        raise ValueError("batch_size must be positive")
+
+    if MAX_CONCURRENT_REQUESTS <= 0:
+        raise ValueError(
+            "max_concurrent_requests must be positive"
+        )
+
+    if MAX_RETRIES < 0:
+        raise ValueError(
+            "chembl_max_retries cannot be negative"
+        )
+
+    # ---------------------------------------------------------
+    # Fields to retrieve
+    # ---------------------------------------------------------
+
+    fields = [
+        "activity_id",
+        "assay_chembl_id",
+        "molecule_chembl_id",
+        "standard_type",
+        "standard_units",
+        "standard_value",
+        "relation",
+        "target_chembl_id",
+
+        # Original reported activity fields
+        "published_type",
+        "published_value",
+        "published_units",
+        "published_relation",
+    ]
+
+    fields_string = ",".join(fields)
+
+    # ---------------------------------------------------------
+    # Build a reproducible checkpoint identifier.
+    #
+    # The checkpoint depends on:
+    #   - retrieval type
+    #   - exact assay IDs
+    #   - requested fields
+    #
+    # This prevents reuse when the batch contents change.
+    # ---------------------------------------------------------
+
+    def checkpoint_path(category, batch, retrieval_type):
+
+        payload = {
+            "retrieval_type": retrieval_type,
+            "ids": sorted(batch),
+            "fields": fields,
+            "api": BASE_URL,
+        }
+
+        encoded = json.dumps(
+            payload,
+            sort_keys=True,
+        ).encode("utf-8")
+
+        digest = hashlib.sha256(
+            encoded
+        ).hexdigest()[:20]
+
+        safe_category = "".join(
+            c if c.isalnum() or c in "-_" else "_"
+            for c in category
+        )
+
+        return os.path.join(
+            CACHE_DIR,
+            f"{safe_category}_{retrieval_type}_{digest}.json"
+        )
+
+    # ---------------------------------------------------------
+    # Robust HTTP JSON retrieval
+    # ---------------------------------------------------------
+
+    async def fetch_json(session, url, params=None):
+
+        for attempt in range(MAX_RETRIES + 1):
+
+            try:
+
+                async with session.get(
+                    url,
+                    params=params,
+                ) as response:
+
+                    if response.status in {
+                        429,
+                        500,
+                        502,
+                        503,
+                        504,
+                    }:
+
+                        retry_after = response.headers.get(
+                            "Retry-After"
+                        )
+
+                        if attempt == MAX_RETRIES:
+                            response.raise_for_status()
+
+                        delay = min(
+                            BASE_DELAY * (2 ** attempt),
+                            60.0,
+                        )
+
+                        if retry_after is not None:
+                            try:
+                                delay = max(
+                                    delay,
+                                    float(retry_after),
+                                )
+                            except ValueError:
+                                pass
+
+                        delay += random.uniform(0, 1)
+
+                        logger.warning(
+                            f"ChEMBL HTTP {response.status}; "
+                            f"retry {attempt + 1}/{MAX_RETRIES} "
+                            f"after {delay:.1f}s"
+                        )
+
+                    else:
+
+                        response.raise_for_status()
+
+                        data = await response.json()
+
+                        if not isinstance(data, dict):
+                            raise ValueError(
+                                "ChEMBL returned a non-dictionary "
+                                f"JSON response: {url}"
+                            )
+
+                        return data
+
+            except (
+                asyncio.TimeoutError,
+                aiohttp.ClientConnectionError,
+                aiohttp.ServerDisconnectedError,
+                aiohttp.ClientPayloadError,
+            ) as exc:
+
+                if attempt == MAX_RETRIES:
+                    raise RuntimeError(
+                        "ChEMBL request failed after "
+                        f"{MAX_RETRIES + 1} attempts: {url}"
+                    ) from exc
+
+                delay = min(
+                    BASE_DELAY * (2 ** attempt),
+                    60.0,
+                )
+
+                delay += random.uniform(0, 1)
+
+                logger.warning(
+                    f"ChEMBL request error "
+                    f"({type(exc).__name__}); "
+                    f"retry {attempt + 1}/{MAX_RETRIES} "
+                    f"after {delay:.1f}s"
+                )
+
+            # Sleep outside the HTTP response context.
+            await asyncio.sleep(delay)
+
+        raise RuntimeError(
+            f"ChEMBL retries exhausted for {url}"
+        )
+
+    # ---------------------------------------------------------
+    # Retrieve all pages for one assay batch.
+    # ---------------------------------------------------------
 
     async def fetch_batch(session, batch):
-        url = build_url(batch)
+
+        params = {
+            "assay_chembl_id__in": ",".join(batch),
+            "only": fields_string,
+            "limit": 1000,
+            "order_by": "activity_id",
+        }
+
+        url = BASE_URL
         results = []
 
+        expected_total = None
+        visited_urls = set()
+
         while url:
-            async with session.get(url) as response:
-                try:
-                    data = await response.json()
-                except Exception as e:
-                    logger.warning(f"Failed JSON decode for {url}: {e}")
-                    break
 
-                if not isinstance(data, dict):
-                    logger.warning(f"Non-dict response for {url}")
-                    break
+            # Detect accidental pagination loops.
+            page_key = (
+                url,
+                tuple(sorted(params.items()))
+                if params is not None
+                else None,
+            )
 
-                if "activities" not in data:
-                    logger.warning(
-                        f"Missing activities field for {url}. "
-                        f"Keys: {list(data.keys())}"
+            if page_key in visited_urls:
+                raise RuntimeError(
+                    f"ChEMBL pagination loop detected: {url}"
+                )
+
+            visited_urls.add(page_key)
+
+            data = await fetch_json(
+                session,
+                url,
+                params=params,
+            )
+
+            if (
+                "activities" not in data
+                or "page_meta" not in data
+            ):
+                raise RuntimeError(
+                    "Incomplete ChEMBL API response. "
+                    f"Keys: {list(data.keys())}"
+                )
+
+            activities = data["activities"]
+            page_meta = data["page_meta"]
+
+            if (
+                not isinstance(activities, list)
+                or not isinstance(page_meta, dict)
+            ):
+                raise RuntimeError(
+                    f"Malformed ChEMBL pagination response: {url}"
+                )
+
+            if expected_total is None:
+                expected_total = page_meta.get(
+                    "total_count"
+                )
+
+                if expected_total is None:
+                    raise RuntimeError(
+                        "ChEMBL response missing total_count"
                     )
-                    break
 
-                if "page_meta" not in data:
-                    logger.warning(
-                        f"Missing page_meta for {url}. "
-                        f"Keys: {list(data.keys())}"
-                    )
-                    break
+                expected_total = int(expected_total)
 
-                results.extend(data.get("activities", []))
+            results.extend(activities)
 
-                next_url = data["page_meta"].get("next")
-                if next_url and next_url.startswith("/"):
-                    next_url = "https://www.ebi.ac.uk" + next_url
+            next_url = page_meta.get("next")
 
-                url = next_url
+            if next_url:
+
+                url = urljoin(
+                    "https://www.ebi.ac.uk",
+                    next_url,
+                )
+
+                # The next URL already contains its query.
+                params = None
+
+            else:
+                url = None
+
+        # -----------------------------------------------------
+        # Verify that every activity was retrieved.
+        # -----------------------------------------------------
+
+        if len(results) != expected_total:
+            raise RuntimeError(
+                "Incomplete ChEMBL batch retrieval: "
+                f"expected {expected_total:,} activities, "
+                f"received {len(results):,}"
+            )
 
         return results
 
-    async def fetch_target_page(session, target_id, offset):
+    # ---------------------------------------------------------
+    # Retrieve target-based activities.
+    # ---------------------------------------------------------
+
+    async def fetch_target_activities(
+        session,
+        target_name,
+        target_id,
+    ):
 
         params = {
             "target_chembl_id": target_id,
             "assay_type": "B",
             "limit": 1000,
-            "offset": offset
+            "order_by": "activity_id",
         }
 
-        async with session.get(BASE_URL, params=params) as response:
-            data = await response.json()
-            return data.get("activities", [])
+        url = BASE_URL
+        results = []
+        expected_total = None
+        visited_urls = set()
 
-    async def fetch_all_batches(batches):
-        connector = aiohttp.TCPConnector(limit_per_host=MAX_CONCURRENT_REQUESTS)
+        while url:
 
-        async with aiohttp.ClientSession(connector=connector) as session:
+            page_key = (
+                url,
+                tuple(sorted(params.items()))
+                if params is not None
+                else None,
+            )
 
-            tasks = [fetch_batch(session, b) for b in batches]
+            if page_key in visited_urls:
+                raise RuntimeError(
+                    f"Pagination loop for {target_name}"
+                )
 
-            results = []
+            visited_urls.add(page_key)
 
-            for f in tqdm(
-                asyncio.as_completed(tasks),
-                total=len(tasks),
-                desc="Fetching activities"
+            data = await fetch_json(
+                session,
+                url,
+                params=params,
+            )
+
+            if (
+                "activities" not in data
+                or "page_meta" not in data
             ):
-                results.extend(await f)
+                raise RuntimeError(
+                    f"Invalid ChEMBL response for {target_name}"
+                )
 
-            return results
+            if expected_total is None:
+                total = data["page_meta"].get(
+                    "total_count"
+                )
 
-    async def fetch_target_activities(target_name, target_id):
+                if total is None:
+                    raise RuntimeError(
+                        f"Missing total_count for {target_name}"
+                    )
 
-        connector = aiohttp.TCPConnector(limit_per_host=MAX_CONCURRENT_REQUESTS)
+                expected_total = int(total)
 
-        async with aiohttp.ClientSession(connector=connector) as session:
+            results.extend(data["activities"])
 
-            # First request to determine total pages
-            params = {
-                "target_chembl_id": target_id,
-                "assay_type": "B",
-                "limit": 1000
-            }
+            next_url = data["page_meta"].get("next")
 
-            async with session.get(BASE_URL, params=params) as response:
-                meta = await response.json()
+            if next_url:
+                url = urljoin(
+                    "https://www.ebi.ac.uk",
+                    next_url,
+                )
+                params = None
+            else:
+                url = None
 
-            total = meta["page_meta"]["total_count"]
-            pages = (total // 1000) + 1
+        if len(results) != expected_total:
+            raise RuntimeError(
+                f"{target_name}: expected "
+                f"{expected_total:,} activities, "
+                f"received {len(results):,}"
+            )
 
-            logger.info(f"Retrieved {total} activity records")
+        return results
 
-            offsets = [i * 1000 for i in range(pages)]
+    # ---------------------------------------------------------
+    # Checkpoint helpers
+    # ---------------------------------------------------------
 
-            tasks = [
-                fetch_target_page(session, target_id, offset)
-                for offset in offsets
-            ]
+    def load_checkpoint(path):
 
-            results = []
+        if not os.path.exists(path):
+            return None
 
-            for f in tqdm(
-                asyncio.as_completed(tasks),
-                total=len(tasks),
-                desc=f"Downloading {target_name}"
-            ):
-                results.extend(await f)
+        try:
+            with open(path, "r") as f:
+                data = json.load(f)
 
-            return results
+            if not isinstance(data, list):
+                raise ValueError(
+                    "Checkpoint does not contain a list"
+                )
+
+            return data
+
+        except (
+            OSError,
+            ValueError,
+            json.JSONDecodeError,
+        ) as exc:
+
+            logger.warning(
+                f"Invalid checkpoint {path}: {exc}. "
+                "Batch will be downloaded again."
+            )
+
+            return None
+
+    def save_checkpoint(path, records):
+
+        temporary_path = path + ".tmp"
+
+        with open(temporary_path, "w") as f:
+            json.dump(records, f)
+
+        # Atomic replacement prevents partial checkpoint files.
+        os.replace(
+            temporary_path,
+            path,
+        )
+
+    # ---------------------------------------------------------
+    # Retrieve or reuse one completed batch.
+    # ---------------------------------------------------------
+
+    async def retrieve_batch_with_checkpoint(
+        session,
+        semaphore,
+        category,
+        batch,
+        retrieval_type="assay",
+    ):
+
+        path = checkpoint_path(
+            category,
+            batch,
+            retrieval_type,
+        )
+
+        cached = load_checkpoint(path)
+
+        if cached is not None:
+            return cached
+
+        async with semaphore:
+
+            if retrieval_type == "assay":
+
+                records = await fetch_batch(
+                    session,
+                    batch,
+                )
+
+            elif retrieval_type == "target":
+
+                target_id = batch[0]
+
+                records = await fetch_target_activities(
+                    session,
+                    category,
+                    target_id,
+                )
+
+            else:
+                raise ValueError(
+                    f"Unknown retrieval type: {retrieval_type}"
+                )
+
+            save_checkpoint(
+                path,
+                records,
+            )
+
+            return records
+
+    # ---------------------------------------------------------
+    # Main asynchronous retrieval.
+    # ---------------------------------------------------------
 
     async def run_retrieval():
 
         all_results = {}
 
-        # ---- ADME assays via keyword matching ----
-        for cat, ids in assay_ids.items():
+        timeout = aiohttp.ClientTimeout(
+            total=REQUEST_TIMEOUT,
+            connect=CONNECT_TIMEOUT,
+            sock_connect=CONNECT_TIMEOUT,
+            sock_read=READ_TIMEOUT,
+        )
 
-            logger.info(f"Fetching {cat} activities")
+        connector = aiohttp.TCPConnector(
+            limit=MAX_CONCURRENT_REQUESTS,
+            limit_per_host=MAX_CONCURRENT_REQUESTS,
+        )
 
-            assay_batches = [
-                ids[i:i+BATCH_SIZE]
-                for i in range(0, len(ids), BATCH_SIZE)
-            ]
+        semaphore = asyncio.Semaphore(
+            MAX_CONCURRENT_REQUESTS
+        )
 
-            acts = await fetch_all_batches(assay_batches)
+        async with aiohttp.ClientSession(
+            connector=connector,
+            timeout=timeout,
+        ) as session:
 
-            logger.info(f"Retrieved {len(acts)} {cat} activity records")
+            # -------------------------------------------------
+            # ADME assay categories
+            # -------------------------------------------------
 
-            all_results[cat] = acts
+            for category, ids in assay_ids.items():
 
-        # ---- Target-based retrieval (e.g. hERG) ----
-        for target_name, target_id in targets.items():
+                logger.info(
+                    f"Fetching {category} activities"
+                )
 
-            logger.info(f"Fetching {target_name} activities via target {target_id}")
+                # Remove duplicate assay IDs.
+                ids = list(dict.fromkeys(ids))
 
-            acts = await fetch_target_activities(target_name, target_id)
+                batches = [
+                    ids[i:i + BATCH_SIZE]
+                    for i in range(
+                        0,
+                        len(ids),
+                        BATCH_SIZE,
+                    )
+                ]
 
-            logger.info(f"Retrieved {len(acts)} {target_name} activity records")
+                tasks = [
+                    asyncio.create_task(
+                        retrieve_batch_with_checkpoint(
+                            session=session,
+                            semaphore=semaphore,
+                            category=category,
+                            batch=batch,
+                            retrieval_type="assay",
+                        )
+                    )
+                    for batch in batches
+                ]
 
-            all_results[target_name] = acts
+                results = []
+
+                try:
+
+                    for future in tqdm(
+                        asyncio.as_completed(tasks),
+                        total=len(tasks),
+                        desc=f"Fetching {category}",
+                    ):
+
+                        batch_results = await future
+
+                        results.extend(
+                            batch_results
+                        )
+
+                except Exception:
+
+                    # Stop unfinished downloads.
+                    for task in tasks:
+                        if not task.done():
+                            task.cancel()
+
+                    await asyncio.gather(
+                        *tasks,
+                        return_exceptions=True,
+                    )
+
+                    raise
+
+                logger.info(
+                    f"Retrieved {len(results):,} "
+                    f"{category} activity records"
+                )
+
+                all_results[category] = results
+
+            # -------------------------------------------------
+            # Target-based retrieval
+            # -------------------------------------------------
+
+            for target_name, target_id in targets.items():
+
+                logger.info(
+                    f"Fetching {target_name} activities "
+                    f"via target {target_id}"
+                )
+
+                records = (
+                    await retrieve_batch_with_checkpoint(
+                        session=session,
+                        semaphore=semaphore,
+                        category=target_name,
+                        batch=[target_id],
+                        retrieval_type="target",
+                    )
+                )
+
+                logger.info(
+                    f"Retrieved {len(records):,} "
+                    f"{target_name} activity records"
+                )
+
+                all_results[target_name] = records
 
         return all_results
 
-    results = asyncio.run(run_retrieval())
+    results = asyncio.run(
+        run_retrieval()
+    )
 
-    return {"activities": results}
+    return {
+        "activities": results
+    }
 
 nest_asyncio.apply()  # nested asyncio loops work in notebooks or pipelines
 
@@ -310,7 +829,11 @@ def enrich_activity_metadata(config, activities=None):
         "standard_units",
         "relation",
         "standard_value",
-        "target_chembl_id"
+        "target_chembl_id",
+        "published_type",
+        "published_value",
+        "published_units",
+        "published_relation",        
     ]
 
     if activities is None:
@@ -417,8 +940,22 @@ def enrich_activity_metadata(config, activities=None):
 
         acts = [a for a in acts if isinstance(a, dict)]
 
-        enriched_cat = load_existing_records(assay_name)
-        processed_ids = {r["activity_id"] for r in enriched_cat}
+        current_activity_ids = {
+            a.get("activity_id")
+            for a in acts
+            if a.get("activity_id") is not None
+        }
+
+        enriched_cat = [
+            r
+            for r in load_existing_records(assay_name)
+            if r.get("activity_id") in current_activity_ids
+        ]
+
+        processed_ids = {
+            r.get("activity_id")
+            for r in enriched_cat
+        }
 
         remaining_acts = [
             a for a in acts if a.get("activity_id") not in processed_ids
