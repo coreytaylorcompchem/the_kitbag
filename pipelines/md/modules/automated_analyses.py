@@ -1,12 +1,10 @@
 import os
 import warnings
 import json
-import itertools
 import h5py
 import re
+import requests
 
-import glob
-import shutil
 import subprocess
 import parmed as pmd
 
@@ -45,11 +43,14 @@ warnings.filterwarnings("ignore", category=DeprecationWarning, module="MDAnalysi
 
 import MDAnalysis as mda
 from MDAnalysis.analysis import rms, align
-from MDAnalysis.lib.distances import distance_array
+from MDAnalysis.lib.distances import distance_array, calc_dihedrals
 from MDAnalysis.lib.mdamath import make_whole
 from MDAnalysis.analysis.hydrogenbonds.hbond_analysis import HydrogenBondAnalysis as HBA
 from MDAnalysis.transformations import unwrap, center_in_box, wrap
 from MDAnalysis.analysis.rms import rmsd
+
+from Bio.Align import PairwiseAligner
+from Bio.SeqUtils import seq1
 
 from sklearn.preprocessing import StandardScaler
 from sklearn.decomposition import IncrementalPCA, PCA
@@ -3563,6 +3564,232 @@ class MMPBSATask:
             "results_dat": output_prefix + ".dat",
         }
 
+class GPCRGenericNumberMapper:
+    """
+    Map GPCRdb generic positions onto an MDAnalysis receptor
+    selection using sequence alignment.
+
+    The mapping is based on sequence identity, not on assuming
+    that topology residue numbers equal UniProt positions.
+    """
+
+    def __init__(self, receptor, entry_name="gpr75_human"):
+
+        self.receptor = receptor
+        self.entry_name = entry_name
+
+        self.residues = list(receptor.residues)
+
+        self.topology_sequence = "".join(
+            seq1(res.resname, custom_map={"HID": "H",
+                                          "HIE": "H",
+                                          "HIP": "H",
+                                          "CYX": "C",
+                                          "ASH": "D",
+                                          "GLH": "E",
+                                          "LYN": "K"})
+            for res in self.residues
+        )
+
+        self.mapping = self._build_mapping()
+
+    @staticmethod
+    def _generic_label(record):
+
+        # Prefer GPCRdb's structural generic numbering.
+        generic = record.get("generic_number")
+
+        if isinstance(generic, dict):
+            generic = generic.get("label")
+
+        if generic:
+            match = re.fullmatch(
+                r"(\d+)x(\d+)",
+                str(generic),
+            )
+
+            if match:
+                return (
+                    f"{match.group(1)}x{match.group(2)}"
+                )
+
+        # Fallback: display numbering may contain
+        # combined Ballesteros-Weinstein and GPCRdb labels,
+        # e.g. "3.50x50".
+        display = record.get("display_generic_number")
+
+        if isinstance(display, dict):
+            display = display.get("label")
+
+        if display:
+
+            match = re.fullmatch(
+                r"(\d+)\.(\d+)x(\d+)",
+                str(display),
+            )
+
+            if match:
+
+                helix = match.group(1)
+                gpcr_position = match.group(3)
+
+                return f"{helix}x{gpcr_position}"
+
+        return None
+
+    def _build_mapping(self):
+
+        url = (
+            "https://gpcrdb.org/services/residues/extended/"
+            f"{self.entry_name}/"
+        )
+
+        response = requests.get(url, timeout=30)
+        response.raise_for_status()
+
+        records = response.json()
+
+        if not isinstance(records, list) or not records:
+            raise ValueError("GPCRdb returned no residue records.")
+
+        records = sorted(
+            records,
+            key=lambda r: int(r["sequence_number"]),
+        )
+
+        reference_sequence = "".join(
+            r["amino_acid"] for r in records
+        )
+
+        aligner = PairwiseAligner()
+        aligner.mode = "global"
+        aligner.match_score = 2.0
+        aligner.mismatch_score = -2.0
+        aligner.open_gap_score = -5.0
+        aligner.extend_gap_score = -0.5
+
+        alignment = aligner.align(
+            reference_sequence,
+            self.topology_sequence,
+        )[0]
+
+        ref_indices, topology_indices = alignment.indices
+
+        mapping = {}
+        matched = 0
+        compared = 0
+
+        for ref_idx, top_idx in zip(
+            ref_indices,
+            topology_indices,
+        ):
+
+            if ref_idx < 0 or top_idx < 0:
+                continue
+
+            compared += 1
+
+            record = records[int(ref_idx)]
+            residue = self.residues[int(top_idx)]
+
+            if (
+                reference_sequence[int(ref_idx)]
+                != self.topology_sequence[int(top_idx)]
+            ):
+                continue
+
+            matched += 1
+
+            generic = self._generic_label(record)
+
+            if generic is not None:
+                mapping[generic] = residue
+
+        identity = matched / max(compared, 1)
+
+        if identity < 0.80:
+            raise ValueError(
+                "Poor GPCRdb-to-topology sequence mapping: "
+                f"identity={identity:.3f}"
+            )
+
+        if not mapping:
+            raise ValueError(
+                "No generic positions mapped to topology."
+            )
+
+        required_positions = [
+            "3x40",
+            "3x50",
+            "5x50",
+            "6x44",
+            "6x48",
+            "7x49",
+            "7x53",
+        ]
+
+        mapped_positions = [
+            position
+            for position in required_positions
+            if position in mapping
+        ]
+
+        missing_positions = [
+            position
+            for position in required_positions
+            if position not in mapping
+        ]
+
+        logger.info(
+            "GPCRdb microswitch mapping: %d/%d positions mapped.",
+            len(mapped_positions),
+            len(required_positions),
+        )
+
+        for position in mapped_positions:
+
+            residue = mapping[position]
+
+            logger.info(
+                "GPCRdb %s -> topology residue %s %d",
+                position,
+                residue.resname,
+                residue.resid,
+            )
+
+        if missing_positions:
+
+            logger.warning(
+                "Missing GPCRdb microswitch positions: %s",
+                missing_positions,
+            )
+
+        if not mapped_positions:
+
+            raise ValueError(
+                "No canonical microswitch positions mapped. "
+                "Check GPCRdb generic-number parsing and "
+                "receptor sequence alignment."
+            )
+
+
+        return mapping
+
+    def get(self, generic_position):
+
+        return self.mapping.get(generic_position)
+
+    def report(self):
+
+        return {
+            position: {
+                "resid": int(res.resid),
+                "resname": str(res.resname),
+                "resindex": int(res.ix),
+            }
+            for position, res in self.mapping.items()
+        }
+
 @register_task(
     "vhh_structural_descriptors",
     category="Post-proc; traj analyses",
@@ -3625,6 +3852,11 @@ class VHHStructuralDescriptorsTask:
         )
 
         self._prepare_selections()
+
+        self.gpcr_mapper = GPCRGenericNumberMapper(
+            receptor=self.receptor,
+            entry_name="gpr75_human",
+        )
 
     # --------------------------------------------------
     # Atom selections
@@ -4152,6 +4384,280 @@ class VHHStructuralDescriptorsTask:
 
         return results
 
+    @staticmethod
+    def _residue_atom(residue, atom_name):
+
+        if residue is None:
+            return None
+
+        atoms = residue.atoms.select_atoms(
+            f"name {atom_name}"
+        )
+
+        if len(atoms) != 1:
+            return None
+
+        return atoms[0]
+
+
+    @staticmethod
+    def _atom_distance(atom_a, atom_b):
+
+        if atom_a is None or atom_b is None:
+            return np.nan
+
+        return float(
+            np.linalg.norm(
+                atom_a.position - atom_b.position
+            )
+        )
+
+
+    @staticmethod
+    def _dihedral_atoms(a, b, c, d):
+
+        if any(x is None for x in (a, b, c, d)):
+            return np.nan
+
+        angle = calc_dihedrals(
+            a.position,
+            b.position,
+            c.position,
+            d.position,
+        )
+
+        return float(np.degrees(angle))
+
+
+    @classmethod
+    def _chi1(cls, residue):
+
+        if residue is None:
+            return np.nan
+
+        # Most residues use CG; branched and sulfur-containing
+        # side chains require different fourth atoms.
+        fourth = {
+            "VAL": "CG1",
+            "ILE": "CG1",
+            "THR": "OG1",
+            "SER": "OG",
+            "CYS": "SG",
+            "CYX": "SG",
+        }.get(residue.resname, "CG")
+
+        atoms = [
+            cls._residue_atom(residue, name)
+            for name in ("N", "CA", "CB", fourth)
+        ]
+
+        return cls._dihedral_atoms(*atoms)
+
+
+    @classmethod
+    def _chi2(cls, residue):
+
+        if residue is None:
+            return np.nan
+
+        fourth = {
+            "PHE": "CD1",
+            "TYR": "CD1",
+            "TRP": "CD1",
+            "HIS": "ND1",
+            "ILE": "CD1",
+            "LEU": "CD1",
+            "ASN": "OD1",
+            "ASP": "OD1",
+            "GLN": "CD",
+            "GLU": "CD",
+            "ARG": "CD",
+            "LYS": "CD",
+            "MET": "SD",
+        }.get(residue.resname)
+
+        if fourth is None:
+            return np.nan
+
+        third = "CG1" if residue.resname == "ILE" else "CG"
+
+        atoms = [
+            cls._residue_atom(residue, name)
+            for name in ("CA", "CB", third, fourth)
+        ]
+
+        return cls._dihedral_atoms(*atoms)
+
+
+    @staticmethod
+    def _minimum_residue_distance(residue_a, residue_b):
+
+        if residue_a is None or residue_b is None:
+            return np.nan
+
+        atoms_a = residue_a.atoms.select_atoms(
+            "not name H* and not type H"
+        )
+
+        atoms_b = residue_b.atoms.select_atoms(
+            "not name H* and not type H"
+        )
+
+        if not len(atoms_a) or not len(atoms_b):
+            return np.nan
+
+        return VHHStructuralDescriptorsTask._minimum_distance(
+            atoms_a,
+            atoms_b,
+        )
+
+    def _microswitch_descriptors(self):
+
+        results = {}
+
+        positions = {
+            "DRY_R": "3x50",
+            "PIF_I": "3x40",
+            "PIF_P": "5x50",
+            "PIF_F": "6x44",
+            "CWXP_W": "6x48",
+            "NPXXY_N": "7x49",
+            "NPXXY_Y": "7x53",
+        }
+
+        residues = {
+            name: self.gpcr_mapper.get(position)
+            for name, position in positions.items()
+        }
+
+        # Individual side-chain rotamers.
+        for name, residue in residues.items():
+
+            prefix = name.lower()
+
+            results[f"{prefix}_chi1_deg"] = (
+                self._chi1(residue)
+            )
+
+            results[f"{prefix}_chi2_deg"] = (
+                self._chi2(residue)
+            )
+
+        # PIF network.
+        pif_pairs = [
+            ("PIF_I", "PIF_P"),
+            ("PIF_I", "PIF_F"),
+            ("PIF_P", "PIF_F"),
+        ]
+
+        for first, second in pif_pairs:
+
+            results[
+                f"{first.lower()}_{second.lower()}_min_distance_A"
+            ] = self._minimum_residue_distance(
+                residues[first],
+                residues[second],
+            )
+
+        # DRY arginine to the nominal TM6 ionic-lock partner.
+        # This is only meaningful when the actual residue at
+        # 6x30 is acidic.
+        arg = residues["DRY_R"]
+        partner = self.gpcr_mapper.get("6x30")
+
+        if (
+            arg is not None
+            and arg.resname == "ARG"
+            and partner is not None
+            and partner.resname in ("ASP", "GLU")
+        ):
+
+            arg_atoms = arg.atoms.select_atoms(
+                "name NH1 NH2 NE"
+            )
+
+            acid_names = (
+                "OD1 OD2"
+                if partner.resname == "ASP"
+                else "OE1 OE2"
+            )
+
+            acid_atoms = partner.atoms.select_atoms(
+                f"name {acid_names}"
+            )
+
+            results["ionic_lock_distance_A"] = (
+                self._minimum_distance(
+                    arg_atoms,
+                    acid_atoms,
+                )
+            )
+
+        else:
+
+            results["ionic_lock_distance_A"] = np.nan
+
+        # NPxxY region.
+        results["np_xxy_n_y_distance_A"] = (
+            self._minimum_residue_distance(
+                residues["NPXXY_N"],
+                residues["NPXXY_Y"],
+            )
+        )
+
+        return results
+
+    def _ecl_backbone_dihedrals(self):
+
+        results = {}
+
+        for region_name, groups in self.ecl.items():
+
+            residues = list(groups["all"].residues)
+
+            for i, residue in enumerate(residues):
+
+                prefix = (
+                    f"{region_name.lower()}_"
+                    f"res{int(residue.resid)}"
+                )
+
+                phi = np.nan
+                psi = np.nan
+
+                # Phi: C(i-1), N(i), CA(i), C(i)
+                if i > 0:
+
+                    previous = residues[i - 1]
+
+                    if int(residue.resid) - int(previous.resid) == 1:
+
+                        phi = self._dihedral_atoms(
+                            self._residue_atom(previous, "C"),
+                            self._residue_atom(residue, "N"),
+                            self._residue_atom(residue, "CA"),
+                            self._residue_atom(residue, "C"),
+                        )
+
+                # Psi: N(i), CA(i), C(i), N(i+1)
+                if i < len(residues) - 1:
+
+                    following = residues[i + 1]
+
+                    if int(following.resid) - int(residue.resid) == 1:
+
+                        psi = self._dihedral_atoms(
+                            self._residue_atom(residue, "N"),
+                            self._residue_atom(residue, "CA"),
+                            self._residue_atom(residue, "C"),
+                            self._residue_atom(following, "N"),
+                        )
+
+                results[f"{prefix}_phi_deg"] = phi
+                results[f"{prefix}_psi_deg"] = psi
+
+        return results
+
     # --------------------------------------------------
     # Main execution
     # --------------------------------------------------
@@ -4252,6 +4758,14 @@ class VHHStructuralDescriptorsTask:
                 self._global_descriptors()
             )
 
+            row.update(
+                self._microswitch_descriptors()
+            )
+
+            row.update(
+                self._ecl_backbone_dihedrals()
+            )
+
             rows.append(row)
 
             for receptor_resid, vhh_resid in sorted(pairs):
@@ -4348,6 +4862,8 @@ class VHHStructuralDescriptorsTask:
                 "initial_time_ps": initial_time_ps,
                 "continuous_across_segments": True,
             },
+            "gpcrdb_entry": "gpr75_human",
+            "gpcrdb_mapping": self.gpcr_mapper.report(),
         }
 
         metadata_path = os.path.join(
@@ -4450,6 +4966,8 @@ class VHHReplicateAnalysisTask:
                 "distributions",
                 "summary",
                 "contacts",
+                "microswitches",
+                "ecl2_dihedrals",
             ]:
 
                 path = os.path.join(
@@ -4667,10 +5185,10 @@ class VHHReplicateAnalysisTask:
 
                 values = df[column].to_numpy(dtype=float)
 
-                if not np.isfinite(values).all():
+                if np.isinf(values).any():
                     raise ValueError(
                         f"{replicate}: descriptor '{column}' "
-                        "contains NaN or infinite values."
+                        "contains infinite values."
                     )
 
         combined = pd.concat(
@@ -5053,6 +5571,10 @@ class VHHReplicateAnalysisTask:
                 ensemble["n_replicates"] >= min_replicates
             ].copy()
 
+            ensemble = ensemble.dropna(
+                subset=["mean", "std"]
+            )
+
             if ensemble.empty:
 
                 logger.warning(
@@ -5148,12 +5670,29 @@ class VHHReplicateAnalysisTask:
 
         for descriptor in descriptors:
 
+            # Remove undefined values for this descriptor.
+            plot_df = df[
+                ["replicate", descriptor]
+            ].dropna(subset=[descriptor]).copy()
+
+            # Some microswitches and terminal backbone dihedrals
+            # may be undefined for every frame.
+            if plot_df.empty:
+
+                logger.info(
+                    "Skipping distribution for %s: "
+                    "no valid values.",
+                    descriptor,
+                )
+
+                continue
+
             fig, ax = plt.subplots(
                 figsize=(9, 5)
             )
 
             sns.boxplot(
-                data=df,
+                data=plot_df,
                 x="replicate",
                 y=descriptor,
                 ax=ax,
@@ -5171,7 +5710,9 @@ class VHHReplicateAnalysisTask:
 
             fig.savefig(
                 os.path.join(
-                    self.plot_dirs[("replicates", "distributions")],
+                    self.plot_dirs[
+                        ("replicates", "distributions")
+                    ],
                     f"distribution_{descriptor}.png",
                 ),
                 dpi=self.dpi,
@@ -5193,7 +5734,17 @@ class VHHReplicateAnalysisTask:
 
             subset = replicate_summary[
                 replicate_summary["descriptor"] == descriptor
-            ]
+            ].dropna(subset=["mean"]).copy()
+
+            if subset.empty:
+
+                logger.info(
+                    "Skipping replicate means for %s: "
+                    "no valid values.",
+                    descriptor,
+                )
+
+                continue
 
             fig, ax = plt.subplots(
                 figsize=(8, 5)
@@ -5401,6 +5952,1003 @@ class VHHReplicateAnalysisTask:
 
         plt.close(fig)
 
+    @staticmethod
+    def _circular_mean_deg(values, axis=None):
+        """Circular mean of angles in degrees, ignoring NaNs."""
+        values = np.asarray(values, dtype=float)
+        radians = np.deg2rad(values)
+
+        with np.errstate(invalid="ignore"):
+            s = np.nanmean(np.sin(radians), axis=axis)
+            c = np.nanmean(np.cos(radians), axis=axis)
+
+        result = np.rad2deg(np.arctan2(s, c))
+        resultant = np.hypot(s, c)
+
+        return np.where(
+            resultant > 1e-8,
+            result,
+            np.nan,
+        )
+
+    @staticmethod
+    def _circular_difference_deg(a, b):
+        """Signed shortest angular difference, in degrees."""
+        return (
+            (np.asarray(a) - np.asarray(b) + 180.0)
+            % 360.0
+        ) - 180.0
+
+    @classmethod
+    def _classify_rotamer(cls, angle):
+
+        if not np.isfinite(angle):
+            return None
+
+        centres = {
+            "gauche_minus": -60.0,
+            "gauche_plus": 60.0,
+            "trans": 180.0,
+        }
+
+        distances = {
+            name: abs(
+                float(
+                    cls._circular_difference_deg(
+                        angle,
+                        centre,
+                    )
+                )
+            )
+            for name, centre in centres.items()
+        }
+
+        return min(
+            distances,
+            key=distances.get,
+        )
+
+    @staticmethod
+    def _circular_dispersion_deg(values, axis=None):
+        """
+        Circular standard deviation in degrees.
+
+        Returns NaN when no valid angular information exists.
+        """
+        values = np.asarray(values, dtype=float)
+        radians = np.deg2rad(values)
+
+        with np.errstate(invalid="ignore"):
+            s = np.nanmean(np.sin(radians), axis=axis)
+            c = np.nanmean(np.cos(radians), axis=axis)
+
+        resultant = np.hypot(s, c)
+
+        with np.errstate(divide="ignore", invalid="ignore"):
+            dispersion = np.rad2deg(
+                np.sqrt(
+                    -2.0 * np.log(
+                        np.clip(resultant, 1e-12, 1.0)
+                    )
+                )
+            )
+
+        return np.where(
+            resultant > 1e-8,
+            dispersion,
+            np.nan,
+        )
+
+    @staticmethod
+    def _microswitch_label(descriptor):
+
+        residue_labels = {
+            "dry_r": "R3x50",
+            "pif_i": "I3x40",
+            "pif_p": "P5x50",
+            "pif_f": "F6x44",
+            "cwxp_w": "W6x48",
+            "npxxy_n": "N7x49",
+            "npxxy_y": "Y7x53",
+        }
+
+        special_labels = {
+            "ionic_lock_distance_A":
+                "Ionic lock: R3x50–TM6 acidic partner",
+
+            "np_xxy_n_y_distance_A":
+                "NPxxY: N7x49–Y7x53 distance",
+        }
+
+        if descriptor in special_labels:
+            return special_labels[descriptor]
+
+        label = descriptor
+
+        # Replace longer keys first to avoid partial matches.
+        for key in sorted(
+            residue_labels,
+            key=len,
+            reverse=True,
+        ):
+            label = label.replace(
+                key,
+                residue_labels[key],
+            )
+
+        label = label.replace(
+            "_chi1_deg",
+            " χ1",
+        )
+
+        label = label.replace(
+            "_chi2_deg",
+            " χ2",
+        )
+
+        label = label.replace(
+            "_min_distance_A",
+            " distance (Å)",
+        )
+
+        label = label.replace("_", "–")
+
+        return label    
+
+    def _plot_microswitch_panels(self, df):
+
+        output_dir = self.plot_dirs[
+            ("replicates", "microswitches")
+        ]
+
+        os.makedirs(output_dir, exist_ok=True)
+
+        motif_groups = {
+            "dry_ionic_lock": (
+                "DRY / ionic lock",
+                ("dry_", "ionic_lock_"),
+            ),
+            "pif": (
+                "PIF",
+                ("pif_",),
+            ),
+            "cwxp": (
+                "CWxP",
+                ("cwxp_",),
+            ),
+            "npxxy": (
+                "NPxxY",
+                ("npxxy_", "np_xxy_"),
+            ),
+        }
+
+        numeric_columns = set(
+            self._descriptor_columns(df)
+        )
+
+        for motif_name, (title, prefixes) in motif_groups.items():
+
+            columns = sorted(
+                col
+                for col in numeric_columns
+                if col.startswith(prefixes)
+                and df[col].notna().any()
+            )
+
+            if not columns:
+                logger.info(
+                    "Skipping %s: no valid descriptors.",
+                    title,
+                )
+                continue
+
+            ncols = 2
+            nrows = int(np.ceil(len(columns) / ncols))
+
+            fig, axes = plt.subplots(
+                nrows,
+                ncols,
+                figsize=(14, max(3.5, 3.0 * nrows)),
+                squeeze=False,
+            )
+
+            axes = axes.ravel()
+
+            for ax, descriptor in zip(axes, columns):
+
+                is_angle = descriptor.endswith("_deg")
+
+                for replicate, group in df.groupby(
+                    "replicate",
+                    sort=False,
+                ):
+
+                    group = group.sort_values("time_ns")
+
+                    x = group["time_ns"].to_numpy(dtype=float)
+                    y = group[descriptor].to_numpy(dtype=float)
+
+                    if not np.isfinite(y).any():
+                        continue
+
+                    if is_angle:
+
+                        radians = np.deg2rad(y)
+
+                        window = self.rolling_window
+
+                        sin_mean = (
+                            pd.Series(np.sin(radians))
+                            .rolling(
+                                window=window,
+                                center=True,
+                                min_periods=1,
+                            )
+                            .mean()
+                            .to_numpy()
+                        )
+
+                        cos_mean = (
+                            pd.Series(np.cos(radians))
+                            .rolling(
+                                window=window,
+                                center=True,
+                                min_periods=1,
+                            )
+                            .mean()
+                            .to_numpy()
+                        )
+
+                        smoothed = np.rad2deg(
+                            np.arctan2(
+                                sin_mean,
+                                cos_mean,
+                            )
+                        )
+
+                    else:
+
+                        smoothed = (
+                            pd.Series(y)
+                            .rolling(
+                                window=self.rolling_window,
+                                center=True,
+                                min_periods=1,
+                            )
+                            .mean()
+                            .to_numpy()
+                        )
+
+                    ax.plot(
+                        x,
+                        smoothed,
+                        linewidth=1.2,
+                        label=str(replicate),
+                    )
+
+                ax.set_title(
+                    self._microswitch_label(descriptor),
+                    fontsize=11,
+                )
+                ax.set_xlabel("Time (ns)")
+                ax.set_ylabel(
+                    "Angle (degrees)"
+                    if is_angle
+                    else "Distance (Å)"
+                )
+
+                if is_angle:
+                    ax.set_ylim(-180, 180)
+
+                ax.grid(alpha=0.2)
+
+            for ax in axes[len(columns):]:
+                ax.set_visible(False)
+
+            handles, labels = axes[0].get_legend_handles_labels()
+
+            if handles:
+                fig.legend(
+                    handles,
+                    labels,
+                    loc="upper right",
+                    title="Replicate",
+                )
+
+            fig.suptitle(
+                f"{title}: replicate trajectories",
+                fontsize=15,
+            )
+
+            fig.tight_layout(
+                rect=(0, 0, 0.94, 0.96)
+            )
+
+            fig.savefig(
+                os.path.join(
+                    output_dir,
+                    f"{motif_name}.png",
+                ),
+                dpi=self.dpi,
+            )
+
+            plt.close(fig)
+
+            logger.info(
+                "Saved microswitch panel: %s",
+                motif_name,
+            )
+
+    def _plot_ensemble_microswitch_panels(self, df):
+
+        output_dir = self.plot_dirs[
+            ("ensemble", "microswitches")
+        ]
+
+        motif_groups = {
+            "dry_ionic_lock": (
+                "DRY / ionic lock",
+                ("dry_", "ionic_lock_"),
+            ),
+            "pif": (
+                "PIF",
+                ("pif_",),
+            ),
+            "cwxp": (
+                "CWxP",
+                ("cwxp_",),
+            ),
+            "npxxy": (
+                "NPxxY",
+                ("npxxy_", "np_xxy_"),
+            ),
+        }
+
+        numeric_columns = set(
+            self._descriptor_columns(df)
+        )
+
+        for motif_name, (title, prefixes) in motif_groups.items():
+
+            columns = sorted(
+                col
+                for col in numeric_columns
+                if col.startswith(prefixes)
+                and df[col].notna().any()
+            )
+
+            if not columns:
+                continue
+
+            ncols = 2
+            nrows = int(np.ceil(len(columns) / ncols))
+
+            fig, axes = plt.subplots(
+                nrows,
+                ncols,
+                figsize=(14, max(3.5, 3.0 * nrows)),
+                squeeze=False,
+            )
+
+            axes = axes.ravel()
+
+            for ax, descriptor in zip(axes, columns):
+
+                is_angle = descriptor.endswith("_deg")
+
+                replicate_series = []
+
+                for replicate, group in df.groupby(
+                    "replicate",
+                    sort=False,
+                ):
+
+                    group = group.sort_values("time_ns")
+
+                    x = group["time_ns"].round(4).to_numpy()
+                    y = group[descriptor].to_numpy(dtype=float)
+
+                    if is_angle:
+
+                        radians = np.deg2rad(y)
+
+                        sin_mean = (
+                            pd.Series(np.sin(radians))
+                            .rolling(
+                                window=self.rolling_window,
+                                center=True,
+                                min_periods=1,
+                            )
+                            .mean()
+                            .to_numpy()
+                        )
+
+                        cos_mean = (
+                            pd.Series(np.cos(radians))
+                            .rolling(
+                                window=self.rolling_window,
+                                center=True,
+                                min_periods=1,
+                            )
+                            .mean()
+                            .to_numpy()
+                        )
+
+                        smoothed = np.rad2deg(
+                            np.arctan2(
+                                sin_mean,
+                                cos_mean,
+                            )
+                        )
+
+                    else:
+
+                        smoothed = (
+                            pd.Series(y)
+                            .rolling(
+                                window=self.rolling_window,
+                                center=True,
+                                min_periods=1,
+                            )
+                            .mean()
+                            .to_numpy()
+                        )
+
+                    replicate_series.append(
+                        pd.DataFrame({
+                            "time_ns": x,
+                            "replicate": replicate,
+                            "value": smoothed,
+                        })
+                    )
+
+                combined = pd.concat(
+                    replicate_series,
+                    ignore_index=True,
+                )
+
+                times = []
+                means = []
+                dispersions = []
+
+                rotamer_populations = {
+                    "gauche_minus": [],
+                    "gauche_plus": [],
+                    "trans": [],
+                }
+
+                for time_ns, group in combined.groupby("time_ns"):
+
+                    values = group["value"].dropna().to_numpy()
+
+                    if len(values) < 2:
+                        continue
+
+                    times.append(time_ns)
+
+                    if is_angle:
+
+                        states = [
+                            self._classify_rotamer(angle)
+                            for angle in values
+                        ]
+
+                        states = [
+                            state
+                            for state in states
+                            if state is not None
+                        ]
+
+                        for state_name in rotamer_populations:
+
+                            rotamer_populations[state_name].append(
+                                sum(s == state_name for s in states)
+                                / len(states)
+                            )
+
+                    else:
+
+                        means.append(
+                            float(np.mean(values))
+                        )
+
+                        dispersions.append(
+                            float(np.std(values, ddof=1))
+                        )
+
+                if not times:
+                    ax.set_visible(False)
+                    continue
+
+                times = np.asarray(times)
+
+                if is_angle:
+
+                    ax.stackplot(
+                        times,
+                        rotamer_populations["gauche_minus"],
+                        rotamer_populations["gauche_plus"],
+                        rotamer_populations["trans"],
+                        labels=[
+                            "gauche−",
+                            "gauche+",
+                            "trans",
+                        ],
+                        alpha=0.75,
+                    )
+
+                    ax.set_ylim(0, 1)
+                    ax.set_ylabel("Rotamer population")
+
+                    ax.legend(
+                        loc="upper right",
+                        fontsize=8,
+                    )
+
+                else:
+
+                    means = np.asarray(means)
+                    dispersions = np.asarray(dispersions)
+
+                    ax.plot(
+                        times,
+                        means,
+                        linewidth=2,
+                        color="tab:blue",
+                        label="Ensemble mean",
+                    )
+
+                    ax.fill_between(
+                        times,
+                        means - dispersions,
+                        means + dispersions,
+                        color="tab:blue",
+                        alpha=0.25,
+                        label="Mean ± SD",
+                    )
+
+                    ax.set_ylabel("Distance (Å)")
+
+
+                ax.set_title(
+                    self._microswitch_label(descriptor),
+                    fontsize=11,
+                )
+
+                ax.set_xlabel("Time (ns)")
+                # ax.set_ylabel(
+                #     "Angle (degrees)"
+                #     if is_angle
+                #     else "Distance (Å)"
+                # )
+
+                ax.grid(alpha=0.2)
+
+            for ax in axes[len(columns):]:
+                ax.set_visible(False)
+
+            fig.suptitle(
+                f"{title}: ensemble",
+                fontsize=15,
+            )
+
+            fig.tight_layout(
+                rect=(0, 0, 1, 0.96)
+            )
+
+            fig.savefig(
+                os.path.join(
+                    output_dir,
+                    f"{motif_name}.png",
+                ),
+                dpi=self.dpi,
+            )
+
+            plt.close(fig)
+
+            logger.info(
+                "Saved ensemble microswitch panel: %s",
+                motif_name,
+            )
+
+
+    def _plot_ecl2_dihedral_analysis(self, df):
+
+        replicate_dir = self.plot_dirs[
+            ("replicates", "ecl2_dihedrals")
+        ]
+
+        ensemble_dir = self.plot_dirs[
+            ("ensemble", "ecl2_dihedrals")
+        ]
+
+        pattern = re.compile(
+            r"^ecl2_res(\d+)_(phi|psi)_deg$"
+        )
+
+        residue_columns = {}
+
+        for column in self._descriptor_columns(df):
+
+            match = pattern.match(column)
+
+            if not match:
+                continue
+
+            resid = int(match.group(1))
+            angle_type = match.group(2)
+
+            residue_columns.setdefault(
+                resid, {}
+            )[angle_type] = column
+
+        if not residue_columns:
+
+            logger.warning(
+                "No ECL2 phi/psi descriptors found."
+            )
+            return
+
+        residues = sorted(residue_columns)
+
+        replicate_groups = {
+            replicate: group.sort_values("time_ns")
+            for replicate, group in df.groupby(
+                "replicate",
+                sort=False,
+            )
+        }
+
+        # --------------------------------------------------
+        # Angular-deviation heatmaps
+        # --------------------------------------------------
+
+        for angle_type in ("phi", "psi"):
+
+            valid_residues = [
+                resid
+                for resid in residues
+                if angle_type in residue_columns[resid]
+                and df[
+                    residue_columns[resid][angle_type]
+                ].notna().any()
+            ]
+
+            if not valid_residues:
+                continue
+
+            # Use common time points across replicas.
+            common_times = None
+
+            for group in replicate_groups.values():
+
+                times = set(
+                    group["time_ns"].round(4)
+                )
+
+                common_times = (
+                    times
+                    if common_times is None
+                    else common_times.intersection(times)
+                )
+
+            times = np.array(
+                sorted(common_times),
+                dtype=float,
+            )
+
+            if len(times) == 0:
+                logger.warning(
+                    "No common time points for ECL2 heatmap."
+                )
+                continue
+
+            matrix = np.full(
+                (len(valid_residues), len(times)),
+                np.nan,
+            )
+
+            for row_idx, resid in enumerate(valid_residues):
+
+                column = residue_columns[resid][angle_type]
+
+                replicate_differences = []
+
+                for group in replicate_groups.values():
+
+                    temp = group[
+                        ["time_ns", column]
+                    ].copy()
+
+                    temp["time_ns"] = (
+                        temp["time_ns"].round(4)
+                    )
+
+                    temp = (
+                        temp.drop_duplicates("time_ns")
+                        .set_index("time_ns")
+                        .reindex(times)
+                    )
+
+                    angles = temp[column].to_numpy(
+                        dtype=float
+                    )
+
+                    valid = np.flatnonzero(
+                        np.isfinite(angles)
+                    )
+
+                    if len(valid) == 0:
+                        continue
+
+                    reference_angle = angles[valid[0]]
+
+                    differences = (
+                        self._circular_difference_deg(
+                            angles,
+                            reference_angle,
+                        )
+                    )
+
+                    replicate_differences.append(
+                        differences
+                    )
+
+                if not replicate_differences:
+                    continue
+
+                replicate_differences = np.asarray(
+                    replicate_differences
+                )
+
+                # Circular mean of signed deviations.
+                matrix[row_idx] = (
+                    self._circular_mean_deg(
+                        replicate_differences,
+                        axis=0,
+                    )
+                )
+
+            fig, ax = plt.subplots(
+                figsize=(
+                    14,
+                    max(5, 0.28 * len(valid_residues)),
+                )
+            )
+
+            sns.heatmap(
+                matrix,
+                cmap="coolwarm",
+                center=0,
+                vmin=-180,
+                vmax=180,
+                xticklabels=False,
+                yticklabels=valid_residues,
+                cbar_kws={
+                    "label": "Angular deviation (degrees)"
+                },
+                ax=ax,
+            )
+
+            # Label approximate simulation times.
+            tick_positions = np.linspace(
+                0,
+                len(times) - 1,
+                min(6, len(times)),
+                dtype=int,
+            )
+
+            ax.set_xticks(
+                tick_positions + 0.5
+            )
+
+            ax.set_xticklabels(
+                [f"{times[i]:.0f}" for i in tick_positions]
+            )
+
+            ax.set_xlabel("Simulation time (ns)")
+            ax.set_ylabel("ECL2 residue")
+
+            ax.set_title(
+                f"ECL2 {angle_type.upper()} angular deviation "
+                "from first analysed frame"
+            )
+
+            fig.tight_layout()
+
+            fig.savefig(
+                os.path.join(
+                    ensemble_dir,
+                    f"ecl2_{angle_type}_heatmap.png",
+                ),
+                dpi=self.dpi,
+            )
+
+            plt.close(fig)
+
+        # --------------------------------------------------
+        # Residue-wise circular variability
+        # --------------------------------------------------
+
+        variability_records = []
+
+        for resid in residues:
+
+            record = {"resid": resid}
+
+            for angle_type in ("phi", "psi"):
+
+                column = residue_columns[resid].get(
+                    angle_type
+                )
+
+                if column is None:
+                    record[angle_type] = np.nan
+                    continue
+
+                replicate_dispersions = []
+
+                for group in replicate_groups.values():
+
+                    values = group[column].dropna()
+
+                    if values.empty:
+                        continue
+
+                    dispersion = (
+                        self._circular_dispersion_deg(
+                            values.to_numpy()
+                        )
+                    )
+
+                    if np.isfinite(dispersion):
+                        replicate_dispersions.append(
+                            float(dispersion)
+                        )
+
+                record[angle_type] = (
+                    float(np.mean(replicate_dispersions))
+                    if replicate_dispersions
+                    else np.nan
+                )
+
+            variability_records.append(record)
+
+        variability = pd.DataFrame(
+            variability_records
+        )
+
+        variability.to_csv(
+            os.path.join(
+                ensemble_dir,
+                "ecl2_circular_variability.csv",
+            ),
+            index=False,
+        )
+
+        fig, ax = plt.subplots(
+            figsize=(12, 5)
+        )
+
+        ax.plot(
+            variability["resid"],
+            variability["phi"],
+            marker="o",
+            label="Phi",
+        )
+
+        ax.plot(
+            variability["resid"],
+            variability["psi"],
+            marker="o",
+            label="Psi",
+        )
+
+        ax.set_xlabel("ECL2 residue")
+        ax.set_ylabel(
+            "Mean within-replicate circular SD (degrees)"
+        )
+
+        ax.set_title(
+            "ECL2 backbone conformational variability"
+        )
+
+        ax.legend()
+        ax.grid(alpha=0.2)
+
+        fig.tight_layout()
+
+        fig.savefig(
+            os.path.join(
+                ensemble_dir,
+                "ecl2_circular_variability.png",
+            ),
+            dpi=self.dpi,
+        )
+
+        plt.close(fig)
+
+        # --------------------------------------------------
+        # Selected Ramachandran plots
+        # --------------------------------------------------
+
+        variability["combined"] = (
+            variability[["phi", "psi"]]
+            .mean(axis=1)
+        )
+
+        selected = (
+            variability.dropna(subset=["combined"])
+            .sort_values(
+                "combined",
+                ascending=False,
+            )
+            .head(3)
+        )
+
+        for resid in selected["resid"]:
+
+            columns = residue_columns[int(resid)]
+
+            if (
+                "phi" not in columns
+                or "psi" not in columns
+            ):
+                continue
+
+            phi_column = columns["phi"]
+            psi_column = columns["psi"]
+
+            fig, ax = plt.subplots(
+                figsize=(7, 6)
+            )
+
+            for replicate, group in replicate_groups.items():
+
+                valid = group[
+                    [phi_column, psi_column]
+                ].dropna()
+
+                if valid.empty:
+                    continue
+
+                ax.scatter(
+                    valid[phi_column],
+                    valid[psi_column],
+                    s=8,
+                    alpha=0.2,
+                    label=str(replicate),
+                )
+
+            ax.set_xlim(-180, 180)
+            ax.set_ylim(-180, 180)
+
+            ax.set_xlabel("Phi (degrees)")
+            ax.set_ylabel("Psi (degrees)")
+
+            ax.set_title(
+                f"ECL2 residue {resid}: Ramachandran"
+            )
+
+            ax.legend(title="Replicate")
+            ax.grid(alpha=0.2)
+
+            fig.tight_layout()
+
+            fig.savefig(
+                os.path.join(
+                    replicate_dir,
+                    f"ecl2_ramachandran_res{resid}.png",
+                ),
+                dpi=self.dpi,
+            )
+
+            plt.close(fig)
+
+        logger.info(
+            "Completed ECL2 dihedral analysis."
+        )
+
     # ==========================================================
     # Main execution
     # ==========================================================
@@ -5419,9 +6967,49 @@ class VHHReplicateAnalysisTask:
             self._descriptor_columns(descriptors)
         )
 
+        motif_prefixes = (
+            "dry_",
+            "ionic_lock_",
+            "pif_",
+            "cwxp_",
+            "npxxy_",
+            "np_xxy_",
+        )
+
+        for column in descriptors.columns:
+
+            if column.startswith(motif_prefixes):
+
+                logger.info(
+                    "Microswitch %-45s valid=%d/%d",
+                    column,
+                    descriptors[column].notna().sum(),
+                    len(descriptors),
+                )        
+
+        def is_motif_descriptor(name):
+
+            if name.startswith(motif_prefixes):
+                return True
+
+            if (
+                name.startswith("ecl2_res")
+                and (
+                    name.endswith("_phi_deg")
+                    or name.endswith("_psi_deg")
+                )
+            ):
+                return True
+
+            return False
+
         if self.plot_descriptors == "all":
 
-            plot_columns = descriptor_columns
+            plot_columns = [
+                col
+                for col in descriptor_columns
+                if not is_motif_descriptor(col)
+            ]
 
         else:
 
@@ -5563,10 +7151,38 @@ class VHHReplicateAnalysisTask:
 
 
         # ======================================================
+        # Consolidated GPCR structural analysis
+        # ======================================================
+
+        logger.info(
+            "Generating microswitch panels..."
+        )
+
+        self._plot_microswitch_panels(
+            descriptors
+        )
+
+        logger.info(
+            "Generating ECL2 dihedral analysis..."
+        )
+
+        self._plot_ecl2_dihedral_analysis(
+            descriptors
+        )
+
+        # ======================================================
         # Ensemble-level plots
         # ======================================================
 
         if self.ensemble_plots.get("enabled", False):
+
+            logger.info(
+                "Generating ensemble microswitch panels..."
+            )
+
+            self._plot_ensemble_microswitch_panels(
+                descriptors
+            )
 
             logger.info(
                 "Generating ensemble time-series plots..."
@@ -5654,6 +7270,7 @@ class VHHReplicateAnalysisTask:
             replicate_means = (
                 df.groupby("replicate")[descriptor]
                 .mean()
+                .dropna()
             )
 
             colors = plt.cm.tab10(
@@ -5738,6 +7355,16 @@ class VHHReplicateAnalysisTask:
                 continue
 
             means = subset["mean"].dropna()
+
+            if means.empty:
+
+                logger.info(
+                    "Skipping ensemble summary for %s: "
+                    "no valid replicate means.",
+                    descriptor,
+                )
+
+                continue
 
             records.append({
                 "descriptor": descriptor,
