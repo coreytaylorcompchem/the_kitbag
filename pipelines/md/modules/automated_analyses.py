@@ -4516,10 +4516,10 @@ class VHHStructuralDescriptorsTask:
         results = {}
 
         positions = {
-            "DRY_R": "3x50",
-            "PIF_I": "3x40",
-            "PIF_P": "5x50",
-            "PIF_F": "6x44",
+            "HRL_R": "3x50",
+            "CLF_L": "3x40",
+            "CLF_C": "5x50",
+            "CLF_F": "6x44",
             "CWXP_W": "6x48",
             "NPXXY_N": "7x49",
             "NPXXY_Y": "7x53",
@@ -4545,9 +4545,9 @@ class VHHStructuralDescriptorsTask:
 
         # PIF network.
         pif_pairs = [
-            ("PIF_I", "PIF_P"),
-            ("PIF_I", "PIF_F"),
-            ("PIF_P", "PIF_F"),
+            ("CLF_L", "CLF_C"),
+            ("CLF_L", "CLF_F"),
+            ("CLF_C", "CLF_F"),
         ]
 
         for first, second in pif_pairs:
@@ -4562,7 +4562,7 @@ class VHHStructuralDescriptorsTask:
         # DRY arginine to the nominal TM6 ionic-lock partner.
         # This is only meaningful when the actual residue at
         # 6x30 is acidic.
-        arg = residues["DRY_R"]
+        arg = residues["HRL_R"]
         partner = self.gpcr_mapper.get("6x30")
 
         if (
@@ -5138,6 +5138,8 @@ class VHHReplicateAnalysisTask:
             "intraloop_sequence_separation",
             "alignment",
             "reference",
+            "gpcrdb_entry",
+            "gpcrdb_mapping",
         ]
 
         for replicate, meta in metadata.items():
@@ -6039,61 +6041,194 @@ class VHHReplicateAnalysisTask:
             np.nan,
         )
 
+    # @staticmethod
+    # def _microswitch_label(descriptor):
+
+    #     residue_labels = {
+    #         "dry_r": "R3x50",
+    #         "pif_i": "I3x40",
+    #         "pif_p": "P5x50",
+    #         "pif_f": "F6x44",
+    #         "cwxp_w": "W6x48",
+    #         "npxxy_n": "N7x49",
+    #         "npxxy_y": "Y7x53",
+    #     }
+
+    #     special_labels = {
+    #         "ionic_lock_distance_A":
+    #             "Ionic lock: R3x50–TM6 acidic partner",
+
+    #         "np_xxy_n_y_distance_A":
+    #             "NPxxY: N7x49–Y7x53 distance",
+    #     }
+
+    #     if descriptor in special_labels:
+    #         return special_labels[descriptor]
+
+    #     label = descriptor
+
+    #     # Replace longer keys first to avoid partial matches.
+    #     for key in sorted(
+    #         residue_labels,
+    #         key=len,
+    #         reverse=True,
+    #     ):
+    #         label = label.replace(
+    #             key,
+    #             residue_labels[key],
+    #         )
+
+    #     label = label.replace(
+    #         "_chi1_deg",
+    #         " χ1",
+    #     )
+
+    #     label = label.replace(
+    #         "_chi2_deg",
+    #         " χ2",
+    #     )
+
+    #     label = label.replace(
+    #         "_min_distance_A",
+    #         " distance (Å)",
+    #     )
+
+    #     label = label.replace("_", "–")
+
+    #     return label    
+
     @staticmethod
-    def _microswitch_label(descriptor):
+    def _three_to_one(resname):
 
-        residue_labels = {
-            "dry_r": "R3x50",
-            "pif_i": "I3x40",
-            "pif_p": "P5x50",
-            "pif_f": "F6x44",
-            "cwxp_w": "W6x48",
-            "npxxy_n": "N7x49",
-            "npxxy_y": "Y7x53",
+        mapping = {
+            "ALA": "A",
+            "ARG": "R",
+            "ASN": "N",
+            "ASP": "D",
+            "CYS": "C",
+            "CYX": "C",
+            "GLN": "Q",
+            "GLU": "E",
+            "GLY": "G",
+            "HIS": "H",
+            "HID": "H",
+            "HIE": "H",
+            "HIP": "H",
+            "ILE": "I",
+            "LEU": "L",
+            "LYS": "K",
+            "MET": "M",
+            "PHE": "F",
+            "PRO": "P",
+            "SER": "S",
+            "THR": "T",
+            "TRP": "W",
+            "TYR": "Y",
+            "VAL": "V",
         }
 
-        special_labels = {
-            "ionic_lock_distance_A":
-                "Ionic lock: R3x50–TM6 acidic partner",
+        return mapping.get(
+            str(resname).upper(),
+            str(resname),
+        )
 
-            "np_xxy_n_y_distance_A":
-                "NPxxY: N7x49–Y7x53 distance",
+
+    def _microswitch_label(self, descriptor):
+
+        positions = {
+            "hrl_r": "3x50",
+            "clf_l": "3x40",
+            "clf_c": "5x50",
+            "clf_f": "6x44",
+            "cwxp_w": "6x48",
+            "npxxy_n": "7x49",
+            "npxxy_y": "7x53",
         }
 
-        if descriptor in special_labels:
-            return special_labels[descriptor]
+        def residue_label(key):
 
-        label = descriptor
+            generic = positions[key]
 
-        # Replace longer keys first to avoid partial matches.
-        for key in sorted(
-            residue_labels,
-            key=len,
-            reverse=True,
-        ):
-            label = label.replace(
-                key,
-                residue_labels[key],
+            residue = self.gpcrdb_mapping.get(
+                generic
             )
 
-        label = label.replace(
-            "_chi1_deg",
-            " χ1",
-        )
+            if residue is None:
+                return generic
 
-        label = label.replace(
-            "_chi2_deg",
-            " χ2",
-        )
+            aa = self._three_to_one(
+                residue["resname"]
+            )
 
-        label = label.replace(
-            "_min_distance_A",
-            " distance (Å)",
-        )
+            resid = residue["resid"]
 
-        label = label.replace("_", "–")
+            return f"{aa}{generic} (res {resid})"
 
-        return label    
+        if descriptor == "ionic_lock_distance_A":
+
+            partner = self.gpcrdb_mapping.get("6x30")
+
+            if partner is not None:
+
+                aa = self._three_to_one(
+                    partner["resname"]
+                )
+
+                partner_label = (
+                    f"{aa}6x30 "
+                    f"(res {partner['resid']})"
+                )
+
+            else:
+                partner_label = "6x30"
+
+            return (
+                f"Ionic lock: "
+                f"{residue_label('hrl_r')} – "
+                f"{partner_label}"
+            )
+
+        if descriptor == "np_xxy_n_y_distance_A":
+
+            return (
+                f"{residue_label('npxxy_n')} – "
+                f"{residue_label('npxxy_y')} "
+                "distance"
+            )
+
+        for suffix, label in (
+            ("_chi1_deg", "χ1"),
+            ("_chi2_deg", "χ2"),
+        ):
+
+            if descriptor.endswith(suffix):
+
+                key = descriptor[:-len(suffix)]
+
+                if key in positions:
+                    return (
+                        f"{residue_label(key)} {label}"
+                    )
+
+        suffix = "_min_distance_A"
+
+        if descriptor.endswith(suffix):
+
+            pair = descriptor[:-len(suffix)]
+
+            for first in positions:
+
+                for second in positions:
+
+                    if pair == f"{first}_{second}":
+
+                        return (
+                            f"{residue_label(first)} – "
+                            f"{residue_label(second)} "
+                            "distance"
+                        )
+
+        return descriptor.replace("_", " ")
 
     def _plot_microswitch_panels(self, df):
 
@@ -6286,16 +6421,16 @@ class VHHReplicateAnalysisTask:
         ]
 
         motif_groups = {
-            "dry_ionic_lock": (
-                "DRY / ionic lock",
-                ("dry_", "ionic_lock_"),
+            "hrl_ionic_lock": (
+                "HRL / ionic lock",
+                ("hrl_", "ionic_lock_"),
             ),
-            "pif": (
-                "PIF",
-                ("pif_",),
+            "clf": (
+                "CLF transmission network",
+                ("clf_",),
             ),
             "cwxp": (
-                "CWxP",
+                "CWxP region",
                 ("cwxp_",),
             ),
             "npxxy": (
@@ -6963,14 +7098,32 @@ class VHHReplicateAnalysisTask:
             self._load_replicates()
         )
 
+        reference_metadata = next(
+            iter(metadata.values())
+        )
+
+        self.gpcrdb_mapping = (
+            reference_metadata.get(
+                "gpcrdb_mapping",
+                {}
+            )
+        )
+
+        if not self.gpcrdb_mapping:
+
+            raise ValueError(
+                "GPCRdb mapping missing from "
+                "replicate metadata."
+            )
+
         descriptor_columns = (
             self._descriptor_columns(descriptors)
         )
 
         motif_prefixes = (
-            "dry_",
+            "hrl_",
+            "clf_",
             "ionic_lock_",
-            "pif_",
             "cwxp_",
             "npxxy_",
             "np_xxy_",
