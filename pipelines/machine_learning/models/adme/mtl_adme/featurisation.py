@@ -26,6 +26,164 @@ logger = setup_logger(__name__, debug_mode=False, simple_format=True)
 # HELPERS
 # =========================
 
+# =========================
+# METABOLIC LIABILITY DESCRIPTORS
+# =========================
+
+METABOLIC_FEATURE_NAMES = [
+    "n_benzylic_ch",
+    "n_allylic_ch",
+    "n_tertiary_aliphatic_ch",
+    "n_secondary_aliphatic_ch2",
+    "n_n_methyl",
+    "n_n_ethyl",
+    "n_o_methyl",
+    "n_o_ethyl",
+    "n_thioether",
+    "n_ester",
+    "n_aromatic_ch",
+    "n_aliphatic_ch",
+]
+
+
+METABOLIC_SMARTS = {
+    "n_n_methyl": "[N;!a]-[CH3]",
+    "n_n_ethyl": "[N;!a]-[CH2]-[CH3]",
+    "n_o_methyl": "[O;!a]-[CH3]",
+    "n_o_ethyl": "[O;!a]-[CH2]-[CH3]",
+    "n_thioether": "[C;!a]-[S;X2;!a]-[C;!a]",
+    "n_ester": "[CX3](=[OX1])[OX2H0][#6]",
+}
+
+
+COMPILED_METABOLIC_SMARTS = {
+    name: Chem.MolFromSmarts(smarts)
+    for name, smarts in METABOLIC_SMARTS.items()
+}
+
+if any(
+    pattern is None
+    for pattern in COMPILED_METABOLIC_SMARTS.values()
+):
+    raise ValueError("Invalid metabolic SMARTS definition")
+
+
+def compute_metabolic_descriptors(mol):
+    """
+    Calculate simple structure-derived metabolic liability descriptors.
+
+    Returns
+    -------
+    np.ndarray
+        Descriptor vector ordered according to
+        METABOLIC_FEATURE_NAMES.
+    """
+
+    counts = {
+        name: 0
+        for name in METABOLIC_FEATURE_NAMES
+    }
+
+    # -------------------------
+    # Atom-based descriptors
+    # -------------------------
+
+    for atom in mol.GetAtoms():
+
+        if atom.GetAtomicNum() != 6:
+            continue
+
+        if atom.GetIsAromatic():
+            if atom.GetTotalNumHs() > 0:
+                counts["n_aromatic_ch"] += 1
+            continue
+
+        n_h = atom.GetTotalNumHs()
+
+        if n_h == 0:
+            continue
+
+        counts["n_aliphatic_ch"] += 1
+
+        neighbours = list(atom.GetNeighbors())
+
+        carbon_neighbours = [
+            neighbour
+            for neighbour in neighbours
+            if neighbour.GetAtomicNum() == 6
+        ]
+
+        n_carbon_neighbours = len(carbon_neighbours)
+
+        # Benzylic carbon:
+        # nonaromatic carbon directly attached to aromatic carbon
+        if any(
+            neighbour.GetIsAromatic()
+            for neighbour in carbon_neighbours
+        ):
+            counts["n_benzylic_ch"] += 1
+
+        # Allylic carbon:
+        # nonaromatic carbon adjacent to an alkene carbon
+        is_allylic = False
+
+        for neighbour in carbon_neighbours:
+
+            for bond in neighbour.GetBonds():
+
+                other = bond.GetOtherAtom(neighbour)
+
+                if other.GetIdx() == atom.GetIdx():
+                    continue
+
+                if (
+                    bond.GetBondType() == Chem.rdchem.BondType.DOUBLE
+                    and other.GetAtomicNum() == 6
+                ):
+                    is_allylic = True
+                    break
+
+            if is_allylic:
+                break
+
+        if is_allylic:
+            counts["n_allylic_ch"] += 1
+
+        # Tertiary aliphatic C-H
+        if (
+            n_carbon_neighbours == 3
+            and n_h == 1
+        ):
+            counts["n_tertiary_aliphatic_ch"] += 1
+
+        # Secondary aliphatic CH2
+        if (
+            n_carbon_neighbours == 2
+            and n_h == 2
+        ):
+            counts["n_secondary_aliphatic_ch2"] += 1
+
+    # -------------------------
+    # SMARTS-based descriptors
+    # -------------------------
+
+    for name, pattern in COMPILED_METABOLIC_SMARTS.items():
+
+        matches = mol.GetSubstructMatches(
+            pattern,
+            uniquify=True
+        )
+
+        counts[name] = len(matches)
+
+    return np.asarray(
+        [
+            counts[name]
+            for name in METABOLIC_FEATURE_NAMES
+        ],
+        dtype=np.float32
+    )
+
 def safe_value(val):
     try:
         if np.isnan(val) or np.isinf(val):
@@ -44,6 +202,7 @@ def prepare_features(
     label_col=None,
     global_scaler=None,
     fit_global_scaler=True,
+    scale_global_features=True,
 ):
     """
     Runs once before featurisation loop.
@@ -61,11 +220,17 @@ def prepare_features(
     smiles_list = df[smiles_col].tolist()
 
     def process_mol(smi):
-        mol = Chem.MolFromSmiles(smi)
-        if mol is None:
-            return np.zeros(27, dtype=np.float32)
 
-        return np.array([
+        mol = Chem.MolFromSmiles(smi)
+
+        if mol is None:
+            return np.zeros(
+                27 + len(METABOLIC_FEATURE_NAMES),
+                dtype=np.float32
+            )
+
+        # Existing physicochemical descriptors
+        physchem = np.array([
             safe_value(Descriptors.MolWt(mol)),
             safe_value(Descriptors.NumHDonors(mol)),
             safe_value(Descriptors.NumHAcceptors(mol)),
@@ -95,15 +260,33 @@ def prepare_features(
             safe_value(Descriptors.NumSaturatedHeterocycles(mol)),
         ], dtype=np.float32)
 
+        # New metabolic liability descriptors
+        metabolic = compute_metabolic_descriptors(mol)
+
+        # Preserve original descriptor ordering
+        return np.concatenate([
+            physchem,
+            metabolic
+        ])
+
     global_feats = [process_mol(s) for s in smiles_list]
     global_feats = np.array(global_feats, dtype=np.float32)
 
-    if fit_global_scaler:
+    if not scale_global_features:
+
+        scaler = None
+        scaled_global_feats = global_feats
+
+    elif fit_global_scaler:
+
         scaler = StandardScaler()
+
         scaled_global_feats = scaler.fit_transform(
             global_feats
         )
+
     else:
+
         if global_scaler is None:
             raise ValueError(
                 "fit_global_scaler=False but no "
@@ -111,6 +294,7 @@ def prepare_features(
             )
 
         scaler = global_scaler
+
         scaled_global_feats = scaler.transform(
             global_feats
         )

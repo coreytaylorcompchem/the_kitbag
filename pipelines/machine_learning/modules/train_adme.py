@@ -934,7 +934,8 @@ def featurise_smiles(config, context):
             feature_state = module.prepare_features(
                 df,
                 smiles_col=smiles_col,
-                fit_global_scaler=True,
+                fit_global_scaler=False,
+                scale_global_features=False,
             )
 
         if not hasattr(module, "prepare_features"):
@@ -1036,6 +1037,48 @@ def featurise_smiles(config, context):
 
     return context
 
+def scale_graph_global_features(
+    train_list,
+    val_list,
+):
+    """
+    Fit StandardScaler on training graphs only,
+    then transform training and validation graphs.
+
+    Returns
+    -------
+    StandardScaler
+        Fitted global descriptor scaler.
+    """
+
+    train_features = np.vstack([
+        graph.global_features.cpu().numpy().reshape(-1)
+        for graph in train_list
+    ])
+
+    scaler = StandardScaler()
+    scaler.fit(train_features)
+
+    for graph_list in [train_list, val_list]:
+
+        for graph in graph_list:
+
+            raw = (
+                graph.global_features
+                .cpu()
+                .numpy()
+                .reshape(1, -1)
+            )
+
+            scaled = scaler.transform(raw)
+
+            graph.global_features = torch.tensor(
+                scaled,
+                dtype=torch.float32
+            )
+
+    return scaler
+
 @register_task(
     "split_data",
     category="ADME",
@@ -1082,9 +1125,35 @@ def split_data(config, context):
     else:
         raise ValueError(f"Unknown split method: {method}")
 
-    logger.info(
-        f"Split sizes | train={len(train_list)} | val={len(val_list)}"
-    )
+    # logger.info(
+    #     f"Split sizes | train={len(train_list)} | val={len(val_list)}"
+    # )
+
+    # ==========================================
+    # FIT GLOBAL FEATURE SCALER ON TRAIN ONLY
+    # ==========================================
+
+    feature_state = context.get("feature_state")
+
+    if feature_state is not None:
+
+        if feature_state.get("global_feature_scaler") is None:
+
+            global_scaler = scale_graph_global_features(
+                train_list,
+                val_list,
+            )
+
+            feature_state["global_feature_scaler"] = (
+                global_scaler
+            )
+
+            context["feature_state"] = feature_state
+
+            logger.info(
+                "Global feature scaler fitted on "
+                "training molecules only."
+            )
 
     # ==========================================
     # DATALOADERS
