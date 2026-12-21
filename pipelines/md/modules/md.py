@@ -4,6 +4,7 @@ import sys
 import platform
 import re
 import csv
+import builtins
 
 from collections import deque
 from datetime import datetime
@@ -137,7 +138,7 @@ class MDWorkflow:
 
         massive_set = set(massive_particles)
 
-        constrained_dof = sum(
+        constrained_dof = builtins.sum(
             1
             for i in range(self.system.getNumConstraints())
             if (
@@ -1569,7 +1570,7 @@ class MDWorkflow:
                             apl = float("nan")
 
                         # Existing density calculation.
-                        mass = sum(
+                        mass = builtins.sum(
                             self.system.getParticleMass(i)
                             for i in range(self.system.getNumParticles())
                         )
