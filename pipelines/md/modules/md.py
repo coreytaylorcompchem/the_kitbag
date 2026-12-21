@@ -840,6 +840,88 @@ class MDWorkflow:
         atoms_list = list(self.topology.atoms())
 
         # -------------------------------
+        # MD diagnostics
+        # -------------------------------
+
+        workflow_cfg = self.config.get(
+            "heat_and_equilibrate", {}
+        )
+
+        diag_cfg = workflow_cfg.get("diagnostics", {})
+
+        diagnostics_enabled = diag_cfg.get("enabled", True)
+
+        diagnostic_interval = int(
+            diag_cfg.get("interval_steps", 50)
+        )
+
+        if diagnostic_interval < 1:
+            raise ValueError(
+                "diagnostics.interval_steps must be >= 1"
+            )
+
+        history_length = int(
+            diag_cfg.get("history_length", 20)
+        )
+
+        if history_length < 1:
+            raise ValueError(
+                "diagnostics.history_length must be >= 1"
+            )
+
+        output_dir = workflow_cfg.get("output_dir") or "."
+
+        diagnostic_dir = os.path.join(
+            output_dir,
+            "heat_equil_diagnostics"
+        )
+
+        os.makedirs(diagnostic_dir, exist_ok=True)
+
+        diagnostic_csv = os.path.join(
+            diagnostic_dir,
+            "md_diagnostics.csv"
+        )
+
+        diagnostic_history = deque(
+            maxlen=history_length
+        )
+
+        last_valid_state = None
+        last_valid_diagnostics = None
+        previous_diagnostics = None
+
+        diagnostic_columns = [
+            "phase",
+            "stage",
+            "step",
+            "target_temperature",
+            "temperature",
+            "potential_energy",
+            "kinetic_energy",
+            "max_force",
+            "rms_force",
+            "p99_force",
+            "volume",
+            "lx",
+            "ly",
+            "lz",
+            "finite_state",
+        ]
+
+        if diagnostics_enabled:
+            with open(diagnostic_csv, "w", newline="") as f:
+                writer = csv.DictWriter(
+                    f,
+                    fieldnames=diagnostic_columns
+                )
+                writer.writeheader()
+
+            logger.info(
+                f"MD diagnostics enabled: {diagnostic_csv}"
+            )
+
+        # -------------------------------
         # REMOVE COM DRIFT
         # -------------------------------
 
@@ -915,25 +997,192 @@ class MDWorkflow:
             self.simulation.context.setParameter(K_PARAM, k_value * kilojoule/(mole*nanometer**2))
             self.integrator.setStepSize(small_dt if i < 3 else original_dt)
 
+            previous_diagnostics = None
+
+            logger.info(
+                f"Heating round {i+1}: "
+                f"target={temp:.1f} K, "
+                f"k={k_value}, "
+                f"dt={self.integrator.getStepSize().value_in_unit(femtoseconds):.3f} fs"
+            )
+
             steps_done = 0
             with tqdm(total=steps_per_round, desc=f"Heating round {i+1}", unit="steps") as pbar:
+                # while steps_done < steps_per_round:
+                #     n = min(heat_step_chunk, steps_per_round - steps_done)
+                #     try:
+                #         self.simulation.step(n)
+                #     except Exception as e:
+                #         # Force check immediately on crash
+                #         state = self.simulation.context.getState(getForces=True)
+                #         forces = state.getForces(asNumpy=True) / (kilojoule/mole/nanometer)
+                #         max_force = np.max(np.linalg.norm(forces, axis=1))
+                #         top5_idx = np.argsort(np.linalg.norm(forces, axis=1))[-5:]
+                #         logger.error(f"Crash during heating round {i+1} at step {steps_done}")
+                #         logger.error(f"Max force before crash: {max_force:.2f} kJ/mol/nm")
+                #         for idx in top5_idx:
+                #             atom = atoms_list[idx]
+                #             fval = np.linalg.norm(forces[idx])
+                #             logger.error(f"Atom {atom.name} (res {atom.residue.name}, idx {idx}) force: {fval:.2f} kJ/mol/nm")
+                #         raise e
+
                 while steps_done < steps_per_round:
-                    n = min(heat_step_chunk, steps_per_round - steps_done)
+
+                    n = min(
+                        heat_step_chunk,
+                        steps_per_round - steps_done
+                    )
+
+                    if diagnostics_enabled:
+                        n = min(n, diagnostic_interval)
+
+                    global_step = (
+                        i * steps_per_round + steps_done
+                    )
+
                     try:
                         self.simulation.step(n)
+
+                        steps_done += n
+                        pbar.update(n)
+
+                        global_step = (
+                            i * steps_per_round + steps_done
+                        )
+
+                        if diagnostics_enabled:
+
+                            diagnostics, state = (
+                                self.collect_md_diagnostics(
+                                    phase="heating",
+                                    stage=i + 1,
+                                    step=global_step,
+                                    target_temp=temp,
+                                    top_n=diag_cfg.get(
+                                        "top_force_atoms", 10
+                                    ),
+                                )
+                            )
+
+                            warnings = self.evaluate_md_warnings(
+                                diagnostics,
+                                previous=previous_diagnostics,
+                                cfg=diag_cfg,
+                            )
+
+                            # Record numerical measurements.
+                            csv_record = {
+                                key: diagnostics[key]
+                                for key in diagnostic_columns
+                            }
+
+                            with open(
+                                diagnostic_csv,
+                                "a",
+                                newline=""
+                            ) as f:
+
+                                writer = csv.DictWriter(
+                                    f,
+                                    fieldnames=diagnostic_columns
+                                )
+
+                                writer.writerow(csv_record)
+
+                            diagnostic_history.append(diagnostics)
+
+                            # Report warnings.
+                            for warning in warnings:
+
+                                log_function = (
+                                    logger.error
+                                    if warning["severity"] == "ERROR"
+                                    else logger.warning
+                                )
+
+                                log_function(
+                                    f"[Heating round {i+1} | "
+                                    f"step {global_step}] "
+                                    f"{warning['message']}"
+                                )
+
+                            if warnings:
+
+                                for atom in diagnostics["top_force_atoms"]:
+
+                                    logger.warning(
+                                        f"  Atom {atom['index']} "
+                                        f"{atom['atom']} "
+                                        f"{atom['residue']}"
+                                        f"{atom['resid']} "
+                                        f"chain {atom['chain']}: "
+                                        f"{atom['force']:.1f} kJ/mol/nm"
+                                    )
+
+                            # Reject invalid states.
+                            if not diagnostics["finite_state"]:
+                                raise RuntimeError(
+                                    "Non-finite MD state detected "
+                                    "during heating"
+                                )
+
+                            # Preserve the last valid state.
+                            last_valid_state = state
+                            last_valid_diagnostics = diagnostics
+                            previous_diagnostics = diagnostics
+
+                            temp_inst = diagnostics["temperature"]
+                            pot_energy = diagnostics["potential_energy"]
+
+                        else:
+
+                            state = self.simulation.context.getState(
+                                getEnergy=True
+                            )
+
+                            temp_inst = (
+                                self.integrator.getTemperature()
+                                .value_in_unit(kelvin)
+                            )
+
+                            pot_energy = (
+                                state.getPotentialEnergy()
+                                .value_in_unit(kilojoule / mole)
+                            )
+
+                        heating_data["step"].append(global_step)
+                        heating_data["temperature"].append(temp_inst)
+                        heating_data["potential_energy"].append(
+                            pot_energy
+                        )
+
                     except Exception as e:
-                        # Force check immediately on crash
-                        state = self.simulation.context.getState(getForces=True)
-                        forces = state.getForces(asNumpy=True) / (kilojoule/mole/nanometer)
-                        max_force = np.max(np.linalg.norm(forces, axis=1))
-                        top5_idx = np.argsort(np.linalg.norm(forces, axis=1))[-5:]
-                        logger.error(f"Crash during heating round {i+1} at step {steps_done}")
-                        logger.error(f"Max force before crash: {max_force:.2f} kJ/mol/nm")
-                        for idx in top5_idx:
-                            atom = atoms_list[idx]
-                            fval = np.linalg.norm(forces[idx])
-                            logger.error(f"Atom {atom.name} (res {atom.residue.name}, idx {idx}) force: {fval:.2f} kJ/mol/nm")
-                        raise e
+
+                        logger.exception(
+                            f"Heating failed in round {i+1} "
+                            f"at approximately step {global_step}"
+                        )
+
+                        if diagnostics_enabled:
+
+                            try:
+                                self.save_md_failure_report(
+                                    output_dir=diagnostic_dir,
+                                    phase="heating",
+                                    stage=i + 1,
+                                    step=global_step,
+                                    exception=e,
+                                    last_valid_state=last_valid_state,
+                                    last_valid_diagnostics=last_valid_diagnostics,
+                                    diagnostic_history=diagnostic_history,
+                                )
+
+                            except Exception:
+                                logger.exception(
+                                    "Failed to write MD failure report"
+                                )
+
+                        raise                
 
                     steps_done += n
                     pbar.update(n)
