@@ -3,8 +3,16 @@ import json
 import sys
 import platform
 import re
+import csv
+import builtins
+
+from collections import deque
+from datetime import datetime
 
 from tqdm import tqdm
+
+import numpy as np
+import pandas as pd
 
 from openmm.app import *
 from openmm.app import PDBFile
@@ -18,9 +26,6 @@ from openmm import Vec3
 from openmm.unit import nanometer, kelvin, atmosphere, picoseconds, kilojoule, mole
 from openmm import CMMotionRemover
 from openmm import CustomCentroidBondForce
-
-import numpy as np
-import pandas as pd
 
 import MDAnalysis as mda
 from MDAnalysis.transformations import unwrap, center_in_box, wrap
@@ -47,6 +52,420 @@ class MDWorkflow:
         self.integrator = None
         self.simulation = None
     
+    def collect_md_diagnostics(
+        self,
+        phase,
+        stage,
+        step,
+        target_temp,
+        top_n=10,
+    ):
+        """
+        Collect MD stability diagnostics.
+
+        Returns
+        -------
+        diagnostics : dict
+            JSON-compatible diagnostic measurements.
+        state : openmm.State
+            State containing positions, velocities, energies and forces.
+
+        Notes
+        -----
+        The returned State is retained for failure reporting.
+        Temperature is calculated from kinetic energy using an
+        approximate effective degrees-of-freedom count.
+        """
+
+        state = self.simulation.context.getState(
+            getEnergy=True,
+            getForces=True,
+            getPositions=True,
+            getVelocities=True,
+            enforcePeriodicBox=False,
+        )
+
+        energy_unit = kilojoule / mole
+        force_unit = kilojoule / (mole * nanometer)
+
+        potential_energy = (
+            state.getPotentialEnergy().value_in_unit(energy_unit)
+        )
+
+        kinetic_energy = (
+            state.getKineticEnergy().value_in_unit(energy_unit)
+        )
+
+        forces = state.getForces(asNumpy=True).value_in_unit(
+            force_unit
+        )
+
+        positions = state.getPositions(asNumpy=True).value_in_unit(
+            nanometer
+        )
+
+        velocities = state.getVelocities(asNumpy=True).value_in_unit(
+            nanometer / picosecond
+        )
+
+        force_norms = np.linalg.norm(forces, axis=1)
+
+        finite_forces = force_norms[np.isfinite(force_norms)]
+
+        if len(finite_forces) > 0:
+            max_force = float(np.max(finite_forces))
+            rms_force = float(
+                np.sqrt(np.mean(finite_forces**2))
+            )
+            p99_force = float(
+                np.percentile(finite_forces, 99)
+            )
+        else:
+            max_force = float("nan")
+            rms_force = float("nan")
+            p99_force = float("nan")
+
+        # Approximate effective degrees of freedom.
+        # Exclude massless particles and virtual sites.
+        massive_particles = [
+            i
+            for i in range(self.system.getNumParticles())
+            if (
+                self.system.getParticleMass(i).value_in_unit(dalton) > 0
+                and not self.system.isVirtualSite(i)
+            )
+        ]
+
+        massive_set = set(massive_particles)
+
+        constrained_dof = builtins.sum(
+            1
+            for i in range(self.system.getNumConstraints())
+            if (
+                self.system.getConstraintParameters(i)[0] in massive_set
+                and self.system.getConstraintParameters(i)[1] in massive_set
+            )
+        )
+
+        dof = 3 * len(massive_particles) - constrained_dof
+
+        has_cmm = any(
+            isinstance(
+                self.system.getForce(i),
+                CMMotionRemover
+            )
+            for i in range(self.system.getNumForces())
+        )
+
+        if has_cmm:
+            dof -= 3
+
+        if dof <= 0:
+            raise ValueError(
+                f"Invalid effective degrees of freedom: {dof}"
+            )
+
+        kB = 0.00831446261815324
+
+        temperature = (
+            2.0 * kinetic_energy / (dof * kB)
+        )
+
+        # Box dimensions and volume.
+        box = state.getPeriodicBoxVectors(asNumpy=True).value_in_unit(
+            nanometer
+        )
+
+        box_matrix = np.asarray(box, dtype=float)
+
+        volume = float(abs(np.linalg.det(box_matrix)))
+
+        box_lengths = np.linalg.norm(box_matrix, axis=1)
+
+        # Identify highest-force atoms.
+        atoms = list(self.topology.atoms())
+
+        valid_indices = np.where(np.isfinite(force_norms))[0]
+
+        sorted_indices = valid_indices[
+            np.argsort(force_norms[valid_indices])[::-1]
+        ][:top_n]
+
+        top_atoms = []
+
+        for idx in sorted_indices:
+            atom = atoms[int(idx)]
+
+            top_atoms.append({
+                "index": int(idx),
+                "atom": atom.name,
+                "residue": atom.residue.name,
+                "resid": atom.residue.id,
+                "chain": atom.residue.chain.id,
+                "force": float(force_norms[idx]),
+            })
+
+        # Explicit numerical validity checks.
+        finite_state = bool(
+            np.all(np.isfinite(positions))
+            and np.all(np.isfinite(velocities))
+            and np.all(np.isfinite(forces))
+            and np.isfinite(potential_energy)
+            and np.isfinite(kinetic_energy)
+            and np.isfinite(temperature)
+            and np.all(np.isfinite(box_matrix))
+            and np.isfinite(volume)
+            and volume > 0
+        )
+
+        diagnostics = {
+            "phase": phase,
+            "stage": int(stage),
+            "step": int(step),
+            "target_temperature": float(target_temp),
+            "temperature": float(temperature),
+            "potential_energy": float(potential_energy),
+            "kinetic_energy": float(kinetic_energy),
+            "max_force": max_force,
+            "rms_force": rms_force,
+            "p99_force": p99_force,
+            "volume": volume,
+            "lx": float(box_lengths[0]),
+            "ly": float(box_lengths[1]),
+            "lz": float(box_lengths[2]),
+            "finite_state": finite_state,
+            "top_force_atoms": top_atoms,
+        }
+
+        return diagnostics, state
+
+    def evaluate_md_warnings(
+        self,
+        diagnostics,
+        previous=None,
+        cfg=None,
+    ):
+        """
+        Evaluate stability warnings from MD diagnostics.
+
+        Returns a list of warning dictionaries.
+        """
+
+        cfg = cfg or {}
+
+        warnings = []
+
+        max_force_threshold = cfg.get(
+            "force_warning_threshold", 10000.0
+        )
+
+        force_spike_factor = cfg.get(
+            "force_spike_factor", 5.0
+        )
+
+        temp_deviation = cfg.get(
+            "temperature_warning_deviation", 100.0
+        )
+
+        volume_change_fraction = cfg.get(
+            "volume_change_warning_fraction", 0.10
+        )
+
+        energy_increase_threshold = cfg.get(
+            "energy_increase_threshold", 20000.0
+        )
+
+        def add_warning(warning_type, message, severity="WARNING"):
+            warnings.append({
+                "type": warning_type,
+                "severity": severity,
+                "message": message,
+                "step": diagnostics["step"],
+                "phase": diagnostics["phase"],
+                "stage": diagnostics["stage"],
+            })
+
+        # Non-finite state.
+        if not diagnostics["finite_state"]:
+            add_warning(
+                "non_finite_state",
+                "Non-finite coordinates, velocities, forces, "
+                "energies or box properties detected.",
+                severity="ERROR",
+            )
+
+            return warnings
+
+        # Absolute force threshold.
+        max_force = diagnostics["max_force"]
+
+        if max_force > max_force_threshold:
+            add_warning(
+                "high_force",
+                f"Maximum force {max_force:.1f} kJ/mol/nm "
+                f"exceeds threshold {max_force_threshold:.1f}",
+            )
+
+        # Temperature deviation.
+        temp = diagnostics["temperature"]
+        target = diagnostics["target_temperature"]
+
+        if abs(temp - target) > temp_deviation:
+            add_warning(
+                "temperature_deviation",
+                f"Instantaneous temperature {temp:.1f} K "
+                f"deviates from target {target:.1f} K",
+            )
+
+        # Changes relative to previous diagnostic sample.
+        if previous is not None:
+
+            previous_force = previous["max_force"]
+
+            if (
+                np.isfinite(previous_force)
+                and previous_force > 0
+                and max_force > previous_force * force_spike_factor
+            ):
+                add_warning(
+                    "force_spike",
+                    f"Maximum force increased from "
+                    f"{previous_force:.1f} to {max_force:.1f} "
+                    f"kJ/mol/nm",
+                )
+
+            energy_change = (
+                diagnostics["potential_energy"]
+                - previous["potential_energy"]
+            )
+
+            if energy_change > energy_increase_threshold:
+                add_warning(
+                    "energy_increase",
+                    f"Potential energy increased by "
+                    f"{energy_change:.1f} kJ/mol",
+                )
+
+            previous_volume = previous["volume"]
+
+            if previous_volume > 0:
+                relative_volume_change = abs(
+                    diagnostics["volume"] - previous_volume
+                ) / previous_volume
+
+                if relative_volume_change > volume_change_fraction:
+                    add_warning(
+                        "volume_change",
+                        f"Box volume changed by "
+                        f"{relative_volume_change * 100:.1f}%",
+                    )
+
+        return warnings
+
+    def save_md_failure_report(
+        self,
+        output_dir,
+        phase,
+        stage,
+        step,
+        exception,
+        last_valid_state=None,
+        last_valid_diagnostics=None,
+        diagnostic_history=None,
+    ):
+        """
+        Save diagnostic information following an MD failure.
+
+        Attempts to preserve the last valid state without querying
+        a potentially corrupted OpenMM Context.
+        """
+
+        failure_dir = os.path.join(
+            output_dir,
+            "failure_diagnostics"
+        )
+
+        os.makedirs(failure_dir, exist_ok=True)
+
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+
+        prefix = f"{phase}_stage{stage}_step{step}_{timestamp}"
+
+        report = {
+            "timestamp": datetime.now().isoformat(),
+            "phase": phase,
+            "stage": int(stage),
+            "step": int(step),
+            "exception": str(exception),
+            "exception_type": type(exception).__name__,
+            "last_valid_diagnostics": last_valid_diagnostics,
+            "diagnostic_history": list(
+                diagnostic_history or []
+            ),
+            "saved_files": {},
+        }
+
+        # Save last valid OpenMM State.
+        if last_valid_state is not None:
+
+            state_path = os.path.join(
+                failure_dir,
+                f"{prefix}_last_valid_state.xml"
+            )
+
+            try:
+                with open(state_path, "w") as f:
+                    f.write(
+                        XmlSerializer.serialize(last_valid_state)
+                    )
+
+                report["saved_files"]["state"] = state_path
+
+            except Exception as save_error:
+                logger.error(
+                    f"Could not save last valid State: {save_error}"
+                )
+
+            # Save coordinates for visual inspection.
+            pdb_path = os.path.join(
+                failure_dir,
+                f"{prefix}_last_valid.pdb"
+            )
+
+            try:
+                with open(pdb_path, "w") as f:
+                    PDBFile.writeFile(
+                        self.topology,
+                        last_valid_state.getPositions(),
+                        f,
+                        keepIds=True,
+                    )
+
+                report["saved_files"]["pdb"] = pdb_path
+
+            except Exception as save_error:
+                logger.error(
+                    f"Could not save diagnostic PDB: {save_error}"
+                )
+
+        report_path = os.path.join(
+            failure_dir,
+            f"{prefix}_report.json"
+        )
+
+        with open(report_path, "w") as f:
+            json.dump(
+                report,
+                f,
+                indent=2,
+                allow_nan=False,
+            )
+
+        logger.error(
+            f"MD failure report saved: {report_path}"
+        )
+
+        return report_path
 
     def load_prepared_system(self, directory):
         topology_path = os.path.join(directory, "topology.pdb")
@@ -422,6 +841,88 @@ class MDWorkflow:
         atoms_list = list(self.topology.atoms())
 
         # -------------------------------
+        # MD diagnostics
+        # -------------------------------
+
+        workflow_cfg = self.config.get(
+            "heat_and_equilibrate", {}
+        )
+
+        diag_cfg = workflow_cfg.get("diagnostics", {})
+
+        diagnostics_enabled = diag_cfg.get("enabled", True)
+
+        diagnostic_interval = int(
+            diag_cfg.get("interval_steps", 50)
+        )
+
+        if diagnostic_interval < 1:
+            raise ValueError(
+                "diagnostics.interval_steps must be >= 1"
+            )
+
+        history_length = int(
+            diag_cfg.get("history_length", 20)
+        )
+
+        if history_length < 1:
+            raise ValueError(
+                "diagnostics.history_length must be >= 1"
+            )
+
+        output_dir = workflow_cfg.get("output_dir") or "."
+
+        diagnostic_dir = os.path.join(
+            output_dir,
+            "heat_equil_diagnostics"
+        )
+
+        os.makedirs(diagnostic_dir, exist_ok=True)
+
+        diagnostic_csv = os.path.join(
+            diagnostic_dir,
+            "md_diagnostics.csv"
+        )
+
+        diagnostic_history = deque(
+            maxlen=history_length
+        )
+
+        last_valid_state = None
+        last_valid_diagnostics = None
+        previous_diagnostics = None
+
+        diagnostic_columns = [
+            "phase",
+            "stage",
+            "step",
+            "target_temperature",
+            "temperature",
+            "potential_energy",
+            "kinetic_energy",
+            "max_force",
+            "rms_force",
+            "p99_force",
+            "volume",
+            "lx",
+            "ly",
+            "lz",
+            "finite_state",
+        ]
+
+        if diagnostics_enabled:
+            with open(diagnostic_csv, "w", newline="") as f:
+                writer = csv.DictWriter(
+                    f,
+                    fieldnames=diagnostic_columns
+                )
+                writer.writeheader()
+
+            logger.info(
+                f"MD diagnostics enabled: {diagnostic_csv}"
+            )
+
+        # -------------------------------
         # REMOVE COM DRIFT
         # -------------------------------
 
@@ -497,25 +998,192 @@ class MDWorkflow:
             self.simulation.context.setParameter(K_PARAM, k_value * kilojoule/(mole*nanometer**2))
             self.integrator.setStepSize(small_dt if i < 3 else original_dt)
 
+            previous_diagnostics = None
+
+            logger.info(
+                f"Heating round {i+1}: "
+                f"target={temp:.1f} K, "
+                f"k={k_value}, "
+                f"dt={self.integrator.getStepSize().value_in_unit(femtoseconds):.3f} fs"
+            )
+
             steps_done = 0
             with tqdm(total=steps_per_round, desc=f"Heating round {i+1}", unit="steps") as pbar:
+                # while steps_done < steps_per_round:
+                #     n = min(heat_step_chunk, steps_per_round - steps_done)
+                #     try:
+                #         self.simulation.step(n)
+                #     except Exception as e:
+                #         # Force check immediately on crash
+                #         state = self.simulation.context.getState(getForces=True)
+                #         forces = state.getForces(asNumpy=True) / (kilojoule/mole/nanometer)
+                #         max_force = np.max(np.linalg.norm(forces, axis=1))
+                #         top5_idx = np.argsort(np.linalg.norm(forces, axis=1))[-5:]
+                #         logger.error(f"Crash during heating round {i+1} at step {steps_done}")
+                #         logger.error(f"Max force before crash: {max_force:.2f} kJ/mol/nm")
+                #         for idx in top5_idx:
+                #             atom = atoms_list[idx]
+                #             fval = np.linalg.norm(forces[idx])
+                #             logger.error(f"Atom {atom.name} (res {atom.residue.name}, idx {idx}) force: {fval:.2f} kJ/mol/nm")
+                #         raise e
+
                 while steps_done < steps_per_round:
-                    n = min(heat_step_chunk, steps_per_round - steps_done)
+
+                    n = min(
+                        heat_step_chunk,
+                        steps_per_round - steps_done
+                    )
+
+                    if diagnostics_enabled:
+                        n = min(n, diagnostic_interval)
+
+                    global_step = (
+                        i * steps_per_round + steps_done
+                    )
+
                     try:
                         self.simulation.step(n)
+
+                        steps_done += n
+                        pbar.update(n)
+
+                        global_step = (
+                            i * steps_per_round + steps_done
+                        )
+
+                        if diagnostics_enabled:
+
+                            diagnostics, state = (
+                                self.collect_md_diagnostics(
+                                    phase="heating",
+                                    stage=i + 1,
+                                    step=global_step,
+                                    target_temp=temp,
+                                    top_n=diag_cfg.get(
+                                        "top_force_atoms", 10
+                                    ),
+                                )
+                            )
+
+                            warnings = self.evaluate_md_warnings(
+                                diagnostics,
+                                previous=previous_diagnostics,
+                                cfg=diag_cfg,
+                            )
+
+                            # Record numerical measurements.
+                            csv_record = {
+                                key: diagnostics[key]
+                                for key in diagnostic_columns
+                            }
+
+                            with open(
+                                diagnostic_csv,
+                                "a",
+                                newline=""
+                            ) as f:
+
+                                writer = csv.DictWriter(
+                                    f,
+                                    fieldnames=diagnostic_columns
+                                )
+
+                                writer.writerow(csv_record)
+
+                            diagnostic_history.append(diagnostics)
+
+                            # Report warnings.
+                            for warning in warnings:
+
+                                log_function = (
+                                    logger.error
+                                    if warning["severity"] == "ERROR"
+                                    else logger.warning
+                                )
+
+                                log_function(
+                                    f"[Heating round {i+1} | "
+                                    f"step {global_step}] "
+                                    f"{warning['message']}"
+                                )
+
+                            if warnings:
+
+                                for atom in diagnostics["top_force_atoms"]:
+
+                                    logger.warning(
+                                        f"  Atom {atom['index']} "
+                                        f"{atom['atom']} "
+                                        f"{atom['residue']}"
+                                        f"{atom['resid']} "
+                                        f"chain {atom['chain']}: "
+                                        f"{atom['force']:.1f} kJ/mol/nm"
+                                    )
+
+                            # Reject invalid states.
+                            if not diagnostics["finite_state"]:
+                                raise RuntimeError(
+                                    "Non-finite MD state detected "
+                                    "during heating"
+                                )
+
+                            # Preserve the last valid state.
+                            last_valid_state = state
+                            last_valid_diagnostics = diagnostics
+                            previous_diagnostics = diagnostics
+
+                            temp_inst = diagnostics["temperature"]
+                            pot_energy = diagnostics["potential_energy"]
+
+                        else:
+
+                            state = self.simulation.context.getState(
+                                getEnergy=True
+                            )
+
+                            temp_inst = (
+                                self.integrator.getTemperature()
+                                .value_in_unit(kelvin)
+                            )
+
+                            pot_energy = (
+                                state.getPotentialEnergy()
+                                .value_in_unit(kilojoule / mole)
+                            )
+
+                        heating_data["step"].append(global_step)
+                        heating_data["temperature"].append(temp_inst)
+                        heating_data["potential_energy"].append(
+                            pot_energy
+                        )
+
                     except Exception as e:
-                        # Force check immediately on crash
-                        state = self.simulation.context.getState(getForces=True)
-                        forces = state.getForces(asNumpy=True) / (kilojoule/mole/nanometer)
-                        max_force = np.max(np.linalg.norm(forces, axis=1))
-                        top5_idx = np.argsort(np.linalg.norm(forces, axis=1))[-5:]
-                        logger.error(f"Crash during heating round {i+1} at step {steps_done}")
-                        logger.error(f"Max force before crash: {max_force:.2f} kJ/mol/nm")
-                        for idx in top5_idx:
-                            atom = atoms_list[idx]
-                            fval = np.linalg.norm(forces[idx])
-                            logger.error(f"Atom {atom.name} (res {atom.residue.name}, idx {idx}) force: {fval:.2f} kJ/mol/nm")
-                        raise e
+
+                        logger.exception(
+                            f"Heating failed in round {i+1} "
+                            f"at approximately step {global_step}"
+                        )
+
+                        if diagnostics_enabled:
+
+                            try:
+                                self.save_md_failure_report(
+                                    output_dir=diagnostic_dir,
+                                    phase="heating",
+                                    stage=i + 1,
+                                    step=global_step,
+                                    exception=e,
+                                    last_valid_state=last_valid_state,
+                                    last_valid_diagnostics=last_valid_diagnostics,
+                                    diagnostic_history=diagnostic_history,
+                                )
+
+                            except Exception:
+                                logger.exception(
+                                    "Failed to write MD failure report"
+                                )
+
+                        raise                
 
                     steps_done += n
                     pbar.update(n)
@@ -667,10 +1335,24 @@ class MDWorkflow:
         equil_df = pd.DataFrame(columns=columns)
 
         # Equilibration loop
-        equil_step_chunk = 10
+        equil_step_chunk = (
+            min(50, diagnostic_interval)
+            if diagnostics_enabled
+            else 10
+        )
+
         steps_done = 0
 
         for stage_idx, k_val in enumerate(equil_restraints_cfg):
+
+            previous_diagnostics = None
+
+            logger.info(
+                f"Equil stage {stage_idx+1}: "
+                f"target={equil_temp:.1f} K, "
+                f"k={k_val}, "
+                f"dt={self.integrator.getStepSize().value_in_unit(femtoseconds):.3f} fs"
+            )
 
             logger.info(f"Equil stage {stage_idx+1}/{equil_stages} with k = {k_val}")
 
@@ -684,58 +1366,269 @@ class MDWorkflow:
 
             with tqdm(total=stage_steps, desc=f"Equil stage {stage_idx+1}", unit="steps") as pbar:
 
+                # while steps_done_stage < stage_steps:
+                #     n = min(equil_step_chunk, stage_steps - steps_done_stage)
+                #     self.simulation.step(n)
+
+                #     steps_done_stage += n
+                #     steps_done += n
+                #     pbar.update(n)
+
+                #     # -------------------------------
+                #     # Diagnostics
+                #     # -------------------------------
+                #     state = self.simulation.context.getState(getEnergy=True, getPositions=True)
+
+                #     kinetic_energy = state.getKineticEnergy()
+
+                #     dof = 3 * self.system.getNumParticles() - self.system.getNumConstraints()
+                #     dof -= 3
+                #     kB = 0.00831446261815324
+
+                #     temp_inst = (2 * kinetic_energy.value_in_unit(kilojoule/mole)) / (dof * kB)
+                #     pot_energy = state.getPotentialEnergy().value_in_unit(kilojoule/mole)
+
+                #     box = state.getPeriodicBoxVectors(asNumpy=True)
+
+                #     lx = box[0][0].value_in_unit(nanometer)
+                #     ly = box[1][1].value_in_unit(nanometer)
+                #     lz = box[2][2].value_in_unit(nanometer)
+
+                #     volume_nm3 = lx * ly * lz
+
+                #     #APL
+
+                #     if n_lipids > 0:
+                #         apl = (lx * ly) / (n_lipids / 2.0)
+                #     else:
+                #         apl = float("nan")
+
+                #     mass = sum([
+                #         self.system.getParticleMass(i)
+                #         for i in range(self.system.getNumParticles())
+                #     ])
+
+                #     mass_g = mass.value_in_unit(dalton) * 1.66054e-24
+                #     volume_mL = volume_nm3 * 1e-21
+                #     density = mass_g / volume_mL
+
+                #     anisotropy = lz / ((lx + ly) / 2.0)
+
+                #     equil_df.loc[len(equil_df)] = [
+                #         steps_done, temp_inst, pot_energy, volume_nm3, density,
+                #         lx, ly, lz, apl, anisotropy
+                #     ]
+
                 while steps_done_stage < stage_steps:
-                    n = min(equil_step_chunk, stage_steps - steps_done_stage)
-                    self.simulation.step(n)
 
-                    steps_done_stage += n
-                    steps_done += n
-                    pbar.update(n)
+                    n = min(
+                        equil_step_chunk,
+                        stage_steps - steps_done_stage
+                    )
 
-                    # -------------------------------
-                    # Diagnostics
-                    # -------------------------------
-                    state = self.simulation.context.getState(getEnergy=True, getPositions=True)
+                    attempted_step = steps_done + n
 
-                    kinetic_energy = state.getKineticEnergy()
+                    try:
+                        self.simulation.step(n)
 
-                    dof = 3 * self.system.getNumParticles() - self.system.getNumConstraints()
-                    dof -= 3
-                    kB = 0.00831446261815324
+                        steps_done_stage += n
+                        steps_done += n
 
-                    temp_inst = (2 * kinetic_energy.value_in_unit(kilojoule/mole)) / (dof * kB)
-                    pot_energy = state.getPotentialEnergy().value_in_unit(kilojoule/mole)
+                        pbar.update(n)
 
-                    box = state.getPeriodicBoxVectors(asNumpy=True)
+                        if diagnostics_enabled:
 
-                    lx = box[0][0].value_in_unit(nanometer)
-                    ly = box[1][1].value_in_unit(nanometer)
-                    lz = box[2][2].value_in_unit(nanometer)
+                            diagnostics, diagnostic_state = (
+                                self.collect_md_diagnostics(
+                                    phase="equilibration",
+                                    stage=stage_idx + 1,
+                                    step=steps_done,
+                                    target_temp=equil_temp,
+                                    top_n=diag_cfg.get(
+                                        "top_force_atoms", 10
+                                    ),
+                                )
+                            )
 
-                    volume_nm3 = lx * ly * lz
+                            warnings = self.evaluate_md_warnings(
+                                diagnostics,
+                                previous=previous_diagnostics,
+                                cfg=diag_cfg,
+                            )
 
-                    #APL
+                            csv_record = {
+                                key: diagnostics[key]
+                                for key in diagnostic_columns
+                            }
 
-                    if n_lipids > 0:
-                        apl = (lx * ly) / (n_lipids / 2.0)
-                    else:
-                        apl = float("nan")
+                            with open(
+                                diagnostic_csv,
+                                "a",
+                                newline=""
+                            ) as f:
 
-                    mass = sum([
-                        self.system.getParticleMass(i)
-                        for i in range(self.system.getNumParticles())
-                    ])
+                                writer = csv.DictWriter(
+                                    f,
+                                    fieldnames=diagnostic_columns
+                                )
 
-                    mass_g = mass.value_in_unit(dalton) * 1.66054e-24
-                    volume_mL = volume_nm3 * 1e-21
-                    density = mass_g / volume_mL
+                                writer.writerow(csv_record)
 
-                    anisotropy = lz / ((lx + ly) / 2.0)
+                            diagnostic_history.append(diagnostics)
 
-                    equil_df.loc[len(equil_df)] = [
-                        steps_done, temp_inst, pot_energy, volume_nm3, density,
-                        lx, ly, lz, apl, anisotropy
-                    ]
+                            for warning in warnings:
+
+                                log_function = (
+                                    logger.error
+                                    if warning["severity"] == "ERROR"
+                                    else logger.warning
+                                )
+
+                                log_function(
+                                    f"[Equil stage {stage_idx+1} | "
+                                    f"step {steps_done}] "
+                                    f"{warning['message']}"
+                                )
+
+                            if warnings:
+
+                                for atom in diagnostics["top_force_atoms"]:
+
+                                    logger.warning(
+                                        f"  Atom {atom['index']} "
+                                        f"{atom['atom']} "
+                                        f"{atom['residue']}"
+                                        f"{atom['resid']} "
+                                        f"chain {atom['chain']}: "
+                                        f"{atom['force']:.1f} kJ/mol/nm"
+                                    )
+
+                            if not diagnostics["finite_state"]:
+                                raise RuntimeError(
+                                    "Non-finite MD state detected "
+                                    "during equilibration"
+                                )
+
+                            last_valid_state = diagnostic_state
+                            last_valid_diagnostics = diagnostics
+                            previous_diagnostics = diagnostics
+
+                            temp_inst = diagnostics["temperature"]
+                            pot_energy = diagnostics["potential_energy"]
+
+                            lx = diagnostics["lx"]
+                            ly = diagnostics["ly"]
+                            lz = diagnostics["lz"]
+
+                            volume_nm3 = diagnostics["volume"]
+
+                        else:
+
+                            state = self.simulation.context.getState(
+                                getEnergy=True,
+                                getPositions=True
+                            )
+
+                            kinetic_energy = (
+                                state.getKineticEnergy()
+                                .value_in_unit(kilojoule / mole)
+                            )
+
+                            dof = (
+                                3 * self.system.getNumParticles()
+                                - self.system.getNumConstraints()
+                                - 3
+                            )
+
+                            kB = 0.00831446261815324
+
+                            temp_inst = (
+                                2 * kinetic_energy / (dof * kB)
+                            )
+
+                            pot_energy = (
+                                state.getPotentialEnergy()
+                                .value_in_unit(kilojoule / mole)
+                            )
+
+                            box = state.getPeriodicBoxVectors(
+                                asNumpy=True
+                            )
+
+                            lx = box[0][0].value_in_unit(nanometer)
+                            ly = box[1][1].value_in_unit(nanometer)
+                            lz = box[2][2].value_in_unit(nanometer)
+
+                            volume_nm3 = lx * ly * lz
+
+                        # Existing APL calculation.
+                        if n_lipids > 0:
+                            apl = (
+                                lx * ly
+                            ) / (n_lipids / 2.0)
+                        else:
+                            apl = float("nan")
+
+                        # Existing density calculation.
+                        mass = builtins.sum(
+                            self.system.getParticleMass(i)
+                            for i in range(self.system.getNumParticles())
+                        )
+
+                        mass_g = (
+                            mass.value_in_unit(dalton)
+                            * 1.66054e-24
+                        )
+
+                        volume_mL = volume_nm3 * 1e-21
+
+                        density = mass_g / volume_mL
+
+                        anisotropy = (
+                            lz / ((lx + ly) / 2.0)
+                        )
+
+                        equil_df.loc[len(equil_df)] = [
+                            steps_done,
+                            temp_inst,
+                            pot_energy,
+                            volume_nm3,
+                            density,
+                            lx,
+                            ly,
+                            lz,
+                            apl,
+                            anisotropy,
+                        ]
+
+                    except Exception as e:
+
+                        logger.exception(
+                            f"Equilibration failed in stage "
+                            f"{stage_idx+1} at approximately "
+                            f"step {attempted_step}"
+                        )
+
+                        if diagnostics_enabled:
+
+                            try:
+                                self.save_md_failure_report(
+                                    output_dir=diagnostic_dir,
+                                    phase="equilibration",
+                                    stage=stage_idx + 1,
+                                    step=attempted_step,
+                                    exception=e,
+                                    last_valid_state=last_valid_state,
+                                    last_valid_diagnostics=last_valid_diagnostics,
+                                    diagnostic_history=diagnostic_history,
+                                )
+
+                            except Exception:
+                                logger.exception(
+                                    "Failed to write MD failure report"
+                                )
+
+                        raise
 
         # Diagnostics
         state = self.simulation.context.getState(getEnergy=True, getPositions=True)
