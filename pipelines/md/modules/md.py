@@ -1334,10 +1334,24 @@ class MDWorkflow:
         equil_df = pd.DataFrame(columns=columns)
 
         # Equilibration loop
-        equil_step_chunk = 10
+        equil_step_chunk = (
+            min(50, diagnostic_interval)
+            if diagnostics_enabled
+            else 10
+        )
+
         steps_done = 0
 
         for stage_idx, k_val in enumerate(equil_restraints_cfg):
+
+            previous_diagnostics = None
+
+            logger.info(
+                f"Equil stage {stage_idx+1}: "
+                f"target={equil_temp:.1f} K, "
+                f"k={k_val}, "
+                f"dt={self.integrator.getStepSize().value_in_unit(femtoseconds):.3f} fs"
+            )
 
             logger.info(f"Equil stage {stage_idx+1}/{equil_stages} with k = {k_val}")
 
@@ -1351,58 +1365,269 @@ class MDWorkflow:
 
             with tqdm(total=stage_steps, desc=f"Equil stage {stage_idx+1}", unit="steps") as pbar:
 
+                # while steps_done_stage < stage_steps:
+                #     n = min(equil_step_chunk, stage_steps - steps_done_stage)
+                #     self.simulation.step(n)
+
+                #     steps_done_stage += n
+                #     steps_done += n
+                #     pbar.update(n)
+
+                #     # -------------------------------
+                #     # Diagnostics
+                #     # -------------------------------
+                #     state = self.simulation.context.getState(getEnergy=True, getPositions=True)
+
+                #     kinetic_energy = state.getKineticEnergy()
+
+                #     dof = 3 * self.system.getNumParticles() - self.system.getNumConstraints()
+                #     dof -= 3
+                #     kB = 0.00831446261815324
+
+                #     temp_inst = (2 * kinetic_energy.value_in_unit(kilojoule/mole)) / (dof * kB)
+                #     pot_energy = state.getPotentialEnergy().value_in_unit(kilojoule/mole)
+
+                #     box = state.getPeriodicBoxVectors(asNumpy=True)
+
+                #     lx = box[0][0].value_in_unit(nanometer)
+                #     ly = box[1][1].value_in_unit(nanometer)
+                #     lz = box[2][2].value_in_unit(nanometer)
+
+                #     volume_nm3 = lx * ly * lz
+
+                #     #APL
+
+                #     if n_lipids > 0:
+                #         apl = (lx * ly) / (n_lipids / 2.0)
+                #     else:
+                #         apl = float("nan")
+
+                #     mass = sum([
+                #         self.system.getParticleMass(i)
+                #         for i in range(self.system.getNumParticles())
+                #     ])
+
+                #     mass_g = mass.value_in_unit(dalton) * 1.66054e-24
+                #     volume_mL = volume_nm3 * 1e-21
+                #     density = mass_g / volume_mL
+
+                #     anisotropy = lz / ((lx + ly) / 2.0)
+
+                #     equil_df.loc[len(equil_df)] = [
+                #         steps_done, temp_inst, pot_energy, volume_nm3, density,
+                #         lx, ly, lz, apl, anisotropy
+                #     ]
+
                 while steps_done_stage < stage_steps:
-                    n = min(equil_step_chunk, stage_steps - steps_done_stage)
-                    self.simulation.step(n)
 
-                    steps_done_stage += n
-                    steps_done += n
-                    pbar.update(n)
+                    n = min(
+                        equil_step_chunk,
+                        stage_steps - steps_done_stage
+                    )
 
-                    # -------------------------------
-                    # Diagnostics
-                    # -------------------------------
-                    state = self.simulation.context.getState(getEnergy=True, getPositions=True)
+                    attempted_step = steps_done + n
 
-                    kinetic_energy = state.getKineticEnergy()
+                    try:
+                        self.simulation.step(n)
 
-                    dof = 3 * self.system.getNumParticles() - self.system.getNumConstraints()
-                    dof -= 3
-                    kB = 0.00831446261815324
+                        steps_done_stage += n
+                        steps_done += n
 
-                    temp_inst = (2 * kinetic_energy.value_in_unit(kilojoule/mole)) / (dof * kB)
-                    pot_energy = state.getPotentialEnergy().value_in_unit(kilojoule/mole)
+                        pbar.update(n)
 
-                    box = state.getPeriodicBoxVectors(asNumpy=True)
+                        if diagnostics_enabled:
 
-                    lx = box[0][0].value_in_unit(nanometer)
-                    ly = box[1][1].value_in_unit(nanometer)
-                    lz = box[2][2].value_in_unit(nanometer)
+                            diagnostics, diagnostic_state = (
+                                self.collect_md_diagnostics(
+                                    phase="equilibration",
+                                    stage=stage_idx + 1,
+                                    step=steps_done,
+                                    target_temp=equil_temp,
+                                    top_n=diag_cfg.get(
+                                        "top_force_atoms", 10
+                                    ),
+                                )
+                            )
 
-                    volume_nm3 = lx * ly * lz
+                            warnings = self.evaluate_md_warnings(
+                                diagnostics,
+                                previous=previous_diagnostics,
+                                cfg=diag_cfg,
+                            )
 
-                    #APL
+                            csv_record = {
+                                key: diagnostics[key]
+                                for key in diagnostic_columns
+                            }
 
-                    if n_lipids > 0:
-                        apl = (lx * ly) / (n_lipids / 2.0)
-                    else:
-                        apl = float("nan")
+                            with open(
+                                diagnostic_csv,
+                                "a",
+                                newline=""
+                            ) as f:
 
-                    mass = sum([
-                        self.system.getParticleMass(i)
-                        for i in range(self.system.getNumParticles())
-                    ])
+                                writer = csv.DictWriter(
+                                    f,
+                                    fieldnames=diagnostic_columns
+                                )
 
-                    mass_g = mass.value_in_unit(dalton) * 1.66054e-24
-                    volume_mL = volume_nm3 * 1e-21
-                    density = mass_g / volume_mL
+                                writer.writerow(csv_record)
 
-                    anisotropy = lz / ((lx + ly) / 2.0)
+                            diagnostic_history.append(diagnostics)
 
-                    equil_df.loc[len(equil_df)] = [
-                        steps_done, temp_inst, pot_energy, volume_nm3, density,
-                        lx, ly, lz, apl, anisotropy
-                    ]
+                            for warning in warnings:
+
+                                log_function = (
+                                    logger.error
+                                    if warning["severity"] == "ERROR"
+                                    else logger.warning
+                                )
+
+                                log_function(
+                                    f"[Equil stage {stage_idx+1} | "
+                                    f"step {steps_done}] "
+                                    f"{warning['message']}"
+                                )
+
+                            if warnings:
+
+                                for atom in diagnostics["top_force_atoms"]:
+
+                                    logger.warning(
+                                        f"  Atom {atom['index']} "
+                                        f"{atom['atom']} "
+                                        f"{atom['residue']}"
+                                        f"{atom['resid']} "
+                                        f"chain {atom['chain']}: "
+                                        f"{atom['force']:.1f} kJ/mol/nm"
+                                    )
+
+                            if not diagnostics["finite_state"]:
+                                raise RuntimeError(
+                                    "Non-finite MD state detected "
+                                    "during equilibration"
+                                )
+
+                            last_valid_state = diagnostic_state
+                            last_valid_diagnostics = diagnostics
+                            previous_diagnostics = diagnostics
+
+                            temp_inst = diagnostics["temperature"]
+                            pot_energy = diagnostics["potential_energy"]
+
+                            lx = diagnostics["lx"]
+                            ly = diagnostics["ly"]
+                            lz = diagnostics["lz"]
+
+                            volume_nm3 = diagnostics["volume"]
+
+                        else:
+
+                            state = self.simulation.context.getState(
+                                getEnergy=True,
+                                getPositions=True
+                            )
+
+                            kinetic_energy = (
+                                state.getKineticEnergy()
+                                .value_in_unit(kilojoule / mole)
+                            )
+
+                            dof = (
+                                3 * self.system.getNumParticles()
+                                - self.system.getNumConstraints()
+                                - 3
+                            )
+
+                            kB = 0.00831446261815324
+
+                            temp_inst = (
+                                2 * kinetic_energy / (dof * kB)
+                            )
+
+                            pot_energy = (
+                                state.getPotentialEnergy()
+                                .value_in_unit(kilojoule / mole)
+                            )
+
+                            box = state.getPeriodicBoxVectors(
+                                asNumpy=True
+                            )
+
+                            lx = box[0][0].value_in_unit(nanometer)
+                            ly = box[1][1].value_in_unit(nanometer)
+                            lz = box[2][2].value_in_unit(nanometer)
+
+                            volume_nm3 = lx * ly * lz
+
+                        # Existing APL calculation.
+                        if n_lipids > 0:
+                            apl = (
+                                lx * ly
+                            ) / (n_lipids / 2.0)
+                        else:
+                            apl = float("nan")
+
+                        # Existing density calculation.
+                        mass = sum(
+                            self.system.getParticleMass(i)
+                            for i in range(self.system.getNumParticles())
+                        )
+
+                        mass_g = (
+                            mass.value_in_unit(dalton)
+                            * 1.66054e-24
+                        )
+
+                        volume_mL = volume_nm3 * 1e-21
+
+                        density = mass_g / volume_mL
+
+                        anisotropy = (
+                            lz / ((lx + ly) / 2.0)
+                        )
+
+                        equil_df.loc[len(equil_df)] = [
+                            steps_done,
+                            temp_inst,
+                            pot_energy,
+                            volume_nm3,
+                            density,
+                            lx,
+                            ly,
+                            lz,
+                            apl,
+                            anisotropy,
+                        ]
+
+                    except Exception as e:
+
+                        logger.exception(
+                            f"Equilibration failed in stage "
+                            f"{stage_idx+1} at approximately "
+                            f"step {attempted_step}"
+                        )
+
+                        if diagnostics_enabled:
+
+                            try:
+                                self.save_md_failure_report(
+                                    output_dir=diagnostic_dir,
+                                    phase="equilibration",
+                                    stage=stage_idx + 1,
+                                    step=attempted_step,
+                                    exception=e,
+                                    last_valid_state=last_valid_state,
+                                    last_valid_diagnostics=last_valid_diagnostics,
+                                    diagnostic_history=diagnostic_history,
+                                )
+
+                            except Exception:
+                                logger.exception(
+                                    "Failed to write MD failure report"
+                                )
+
+                        raise
 
         # Diagnostics
         state = self.simulation.context.getState(getEnergy=True, getPositions=True)
