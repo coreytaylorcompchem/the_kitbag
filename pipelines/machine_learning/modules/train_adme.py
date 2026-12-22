@@ -923,6 +923,24 @@ def featurise_smiles(config, context):
                     "checkpoint support."
                 )
 
+                expected_features = global_feature_scaler.n_features_in_
+
+                logger.info(
+                    f"Pretrained global feature scaler expects "
+                    f"{expected_features} features."
+                )
+
+                logger.info(
+                    f"Pretrained checkpoint global_feat_dim: "
+                    f"{checkpoint.get('global_feat_dim')}"
+                )
+
+                if hasattr(global_feature_scaler, "feature_names_in_"):
+                    logger.info(
+                        f"Pretrained scaler feature names: "
+                        f"{global_feature_scaler.feature_names_in_.tolist()}"
+                    )
+
             feature_state = module.prepare_features(
                 df,
                 smiles_col=smiles_col,
